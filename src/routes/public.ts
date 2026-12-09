@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express'
 import { ObjectId } from 'mongodb'
-import { COLLECTIONS, connectDb, serializeDoc } from '../db'
+import { COLLECTIONS, connectDb, serializeDoc, serializeGame } from '../db'
 import {
   computeISTPublishAtISO,
   formatTime12h,
@@ -157,7 +157,7 @@ router.get('/portal', async (_req: Request, res: Response) => {
     }
 
     const enrichedGames = gamesDocs.map((raw) => {
-      const g = serializeDoc(raw)
+      const g = serializeGame(raw)
       const yRow = resultMap.get(`${g.id}:${yesterdayIST}`)
       const tRow = resultMap.get(`${g.id}:${todayIST}`)
       const yVisible = isResultPubliclyVisible(yRow, now)
@@ -170,6 +170,9 @@ router.get('/portal', async (_req: Request, res: Response) => {
         result_time: g.result_time,
         time_display: formatTime12h(g.result_time),
         section_type: g.section_type,
+        show_in_hero: g.show_in_hero,
+        show_in_banner: g.show_in_banner,
+        table_section: g.table_section,
         display_order: g.display_order,
         yesterday_result: yVisible ? normalizeTwoDigitNumber(yRow?.result_number) : null,
         today_result: tVisible ? normalizeTwoDigitNumber(tRow?.result_number) : null,
@@ -188,10 +191,10 @@ router.get('/portal', async (_req: Request, res: Response) => {
       success: true,
       data: {
         siteConfig: configDoc ? serializeDoc(configDoc) : null,
-        heroFeatured: enrichedGames.filter((g) => g.section_type === 'hero_featured'),
-        specialBanner: enrichedGames.filter((g) => g.section_type === 'special_banner'),
-        table1: enrichedGames.filter((g) => g.section_type === 'main_table_1'),
-        table2: enrichedGames.filter((g) => g.section_type === 'main_table_2'),
+        heroFeatured: enrichedGames.filter((g) => g.show_in_hero),
+        specialBanner: enrichedGames.filter((g) => g.show_in_banner),
+        table1: enrichedGames.filter((g) => g.table_section === 'main_table_1'),
+        table2: enrichedGames.filter((g) => g.table_section === 'main_table_2'),
         allGames: enrichedGames,
         khaiwalCards: khaiwalDocs.map(serializeDoc),
         infoBlocks: infoDocs.map(serializeDoc),
@@ -294,7 +297,7 @@ router.get('/charts/monthly', async (req: Request, res: Response) => {
         : Promise.resolve([]),
     ])
 
-    const games = gamesDocs.map(serializeDoc)
+    const games = gamesDocs.map(serializeGame)
     const cellMap = new Map<string, string>()
     for (const r of resultsDocs) {
       if (!isResultPubliclyVisible(r, now)) continue
@@ -305,10 +308,10 @@ router.get('/charts/monthly', async (req: Request, res: Response) => {
     }
 
     const table1Games = games.filter(
-      (g) => g.section_type === 'main_table_1' || g.section_type === 'special_banner'
+      (g) => g.table_section === 'main_table_1' || g.show_in_banner
     )
     const table2Games = games.filter(
-      (g) => g.section_type === 'main_table_2' || g.section_type === 'hero_featured'
+      (g) => g.table_section === 'main_table_2' || (g.show_in_hero && g.table_section === 'none')
     )
 
     const rows = []

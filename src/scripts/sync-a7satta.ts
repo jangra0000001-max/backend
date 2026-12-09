@@ -131,6 +131,15 @@ async function syncA7Satta() {
     displayOrder: number
   ) => {
     seenSlugs.add(slug)
+    const showInHero = sectionType === 'hero_featured'
+    const showInBanner = sectionType === 'special_banner'
+    const tableSection =
+      sectionType === 'main_table_1' || sectionType === 'main_table_2'
+        ? sectionType
+        : slug === 'mohali-7'
+        ? 'main_table_2'
+        : 'none'
+
     gameOps.push({
       updateOne: {
         filter: { slug },
@@ -139,12 +148,17 @@ async function syncA7Satta() {
             name: sanitizeText(name).toUpperCase(),
             slug,
             result_time: normalizeTime24h(resultTime) || '18:00:00',
-            section_type: sectionType,
-            display_order: displayOrder,
-            is_active: true,
             updated_at: nowISO,
           },
-          $setOnInsert: { created_at: nowISO },
+          $setOnInsert: {
+            section_type: sectionType,
+            show_in_hero: showInHero,
+            show_in_banner: showInBanner,
+            table_section: tableSection,
+            display_order: displayOrder,
+            is_active: true,
+            created_at: nowISO,
+          },
         },
         upsert: true,
       },

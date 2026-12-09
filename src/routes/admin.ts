@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import { ObjectId } from 'mongodb'
-import { COLLECTIONS, connectDb, serializeDoc } from '../db'
+import { COLLECTIONS, connectDb, normalizeGamePlacement, serializeDoc, serializeGame } from '../db'
 import {
   computeISTPublishAtISO,
   formatTime12h,
@@ -116,7 +116,7 @@ router.get('/admin/quick-results', requireAdmin, async (req: AuthedRequest, res:
     const [gamesDocs, resultsDocs] = await Promise.all([
       db
         .collection(COLLECTIONS.GAMES)
-        .find({ is_active: true })
+        .find({})
         .sort({ result_time: 1, display_order: 1 })
         .toArray(),
       db
@@ -131,7 +131,7 @@ router.get('/admin/quick-results', requireAdmin, async (req: AuthedRequest, res:
     }
 
     const games = gamesDocs.map((raw) => {
-      const g = serializeDoc(raw)
+      const g = serializeGame(raw)
       const yRow = map.get(`${g.id}:${yesterdayDate}`)
       const tRow = map.get(`${g.id}:${dateParam}`)
       return {
@@ -141,6 +141,10 @@ router.get('/admin/quick-results', requireAdmin, async (req: AuthedRequest, res:
         result_time: g.result_time,
         time_display: formatTime12h(g.result_time),
         section_type: g.section_type,
+        show_in_hero: g.show_in_hero,
+        show_in_banner: g.show_in_banner,
+        table_section: g.table_section,
+        is_active: g.is_active,
         yesterday_number: yRow?.result_number || null,
         today_id: tRow ? String(tRow._id) : null,
         today_number: tRow?.result_number || '',
@@ -241,9 +245,9 @@ router.get('/admin/games', requireAdmin, async (_req: AuthedRequest, res: Respon
     const docs = await db
       .collection(COLLECTIONS.GAMES)
       .find({})
-      .sort({ section_type: 1, display_order: 1, result_time: 1 })
+      .sort({ display_order: 1, result_time: 1 })
       .toArray()
-    res.json({ success: true, data: docs.map(serializeDoc) })
+    res.json({ success: true, data: docs.map(serializeGame) })
   } catch (error: any) {
     res.status(500).json({ success: false, error: error?.message || 'Failed to load games' })
   }
@@ -254,14 +258,19 @@ router.post('/admin/games', requireAdmin, async (req: AuthedRequest, res: Respon
     const name = sanitizeText(req.body?.name).toUpperCase()
     const slug = toSlug(sanitizeText(req.body?.slug || name))
     const resultTime = normalizeTime24h(String(req.body?.result_time || ''))
-    const sectionType = VALID_SECTIONS.has(req.body?.section_type)
-      ? req.body.section_type
-      : 'main_table_1'
+    const placement = normalizeGamePlacement({
+      show_in_hero: req.body?.show_in_hero,
+      show_in_banner: req.body?.show_in_banner,
+      table_section: req.body?.table_section,
+      section_type: VALID_SECTIONS.has(req.body?.section_type)
+        ? req.body.section_type
+        : 'main_table_1',
+    })
     const displayOrder = Number(req.body?.display_order) || 0
     const isActive = req.body?.is_active !== undefined ? Boolean(req.body.is_active) : true
 
     if (!name || name.length < 2) {
-      res.status(400).json({ success: false, error: 'Game name is required' })
+      res.status(400).json({ success: false, error: 'Location name is required' })
       return
     }
     if (!slug || !resultTime) {
@@ -272,12 +281,23 @@ router.post('/admin/games', requireAdmin, async (req: AuthedRequest, res: Respon
     }
 
     const db = await connectDb()
+    const duplicate = await db.collection(COLLECTIONS.GAMES).findOne({
+      $or: [{ slug }, { name }],
+    })
+    if (duplicate) {
+      res.status(409).json({
+        success: false,
+        error: `Location "${name}" (${slug}) already exists. Toggle its Hero/Banner/Table flags instead of creating a duplicate.`,
+      })
+      return
+    }
+
     const now = new Date().toISOString()
     const doc = {
       name,
       slug,
       result_time: resultTime,
-      section_type: sectionType,
+      ...placement,
       display_order: displayOrder,
       is_active: isActive,
       created_at: now,
@@ -289,51 +309,81 @@ router.post('/admin/games', requireAdmin, async (req: AuthedRequest, res: Respon
       action: 'CREATE',
       entity: 'games',
       entityId: String(inserted.insertedId),
-      summary: `Created game ${name} (${sectionType}, ${resultTime})`,
+      summary: `Created location ${name} (table=${placement.table_section}, hero=${placement.show_in_hero}, banner=${placement.show_in_banner}, active=${isActive})`,
       req,
     })
     res.status(201).json({
       success: true,
       data: { ...doc, id: String(inserted.insertedId) },
-      message: 'Game created successfully',
+      message: `${name} stored ${isActive ? 'and enabled on frontend' : 'as hidden draft'}`,
     })
   } catch (error: any) {
     if (error?.code === 11000) {
-      res.status(409).json({ success: false, error: 'Game slug already exists' })
+      res.status(409).json({ success: false, error: 'Location already exists' })
       return
     }
-    res.status(500).json({ success: false, error: error?.message || 'Failed to create game' })
+    res.status(500).json({ success: false, error: error?.message || 'Failed to create location' })
   }
 })
 
 router.put('/admin/games', requireAdmin, async (req: AuthedRequest, res: Response) => {
   try {
     const oid = toObjectId(String(req.body?.id || ''))
-    const name = sanitizeText(req.body?.name).toUpperCase()
-    const slug = toSlug(sanitizeText(req.body?.slug || name))
-    const resultTime = normalizeTime24h(String(req.body?.result_time || ''))
-    const sectionType = VALID_SECTIONS.has(req.body?.section_type)
-      ? req.body.section_type
-      : 'main_table_1'
-    const displayOrder = Number(req.body?.display_order) || 0
-    const isActive = req.body?.is_active !== undefined ? Boolean(req.body.is_active) : true
-
-    if (!oid || !name || !slug || !resultTime) {
-      res
-        .status(400)
-        .json({ success: false, error: 'Valid id, name, slug, and result_time are required' })
+    if (!oid) {
+      res.status(400).json({ success: false, error: 'Valid location id is required' })
       return
     }
 
     const db = await connectDb()
+    const existing = await db.collection(COLLECTIONS.GAMES).findOne({ _id: oid })
+    if (!existing) {
+      res.status(404).json({ success: false, error: 'Location not found' })
+      return
+    }
+
+    const resultTime = normalizeTime24h(String(req.body?.result_time || existing.result_time))
+    if (!resultTime) {
+      res.status(400).json({ success: false, error: 'Valid result_time (HH:MM) is required' })
+      return
+    }
+
+    // Preserve unique immutable slug & existing name unless explicitly verified unique
+    const nextName = req.body?.name
+      ? sanitizeText(req.body.name).toUpperCase()
+      : existing.name
+
+    const placement = normalizeGamePlacement({
+      show_in_hero:
+        req.body?.show_in_hero !== undefined
+          ? Boolean(req.body.show_in_hero)
+          : existing.show_in_hero ?? existing.section_type === 'hero_featured',
+      show_in_banner:
+        req.body?.show_in_banner !== undefined
+          ? Boolean(req.body.show_in_banner)
+          : existing.show_in_banner ?? existing.section_type === 'special_banner',
+      table_section:
+        req.body?.table_section !== undefined
+          ? req.body.table_section
+          : existing.table_section ??
+            (existing.section_type === 'main_table_1' || existing.section_type === 'main_table_2'
+              ? existing.section_type
+              : 'none'),
+      section_type: req.body?.section_type || existing.section_type,
+    })
+
+    const displayOrder =
+      req.body?.display_order !== undefined ? Number(req.body.display_order) || 0 : existing.display_order || 0
+    const isActive =
+      req.body?.is_active !== undefined ? Boolean(req.body.is_active) : existing.is_active !== false
+
     const updated = await db.collection(COLLECTIONS.GAMES).findOneAndUpdate(
       { _id: oid },
       {
         $set: {
-          name,
-          slug,
+          name: nextName,
+          slug: existing.slug, // Keep unique slug immutable
           result_time: resultTime,
-          section_type: sectionType,
+          ...placement,
           display_order: displayOrder,
           is_active: isActive,
           updated_at: new Date().toISOString(),
@@ -341,34 +391,87 @@ router.put('/admin/games', requireAdmin, async (req: AuthedRequest, res: Respons
       },
       { returnDocument: 'after' }
     )
-    if (!updated) {
-      res.status(404).json({ success: false, error: 'Game not found' })
-      return
-    }
 
     await logAudit({
       username: req.user!.username,
       action: 'UPDATE',
       entity: 'games',
       entityId: req.body.id,
-      summary: `Updated game ${name} (${sectionType})`,
+      summary: `Updated ${nextName} (active=${isActive}, hero=${placement.show_in_hero}, banner=${placement.show_in_banner}, table=${placement.table_section})`,
       req,
     })
-    res.json({ success: true, data: serializeDoc(updated), message: 'Game updated successfully' })
+    res.json({
+      success: true,
+      data: updated ? serializeGame(updated) : null,
+      message: `${nextName} updated successfully`,
+    })
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error?.message || 'Failed to update game' })
+    res.status(500).json({ success: false, error: error?.message || 'Failed to update location' })
   }
 })
 
 router.patch('/admin/games', requireAdmin, async (req: AuthedRequest, res: Response) => {
   try {
-    const items = Array.isArray(req.body?.items) ? req.body.items : []
-    if (items.length === 0) {
-      res.status(400).json({ success: false, error: 'items array is required' })
-      return
-    }
     const db = await connectDb()
     const now = new Date().toISOString()
+
+    // Single-record quick toggle (is_active / show_in_hero / show_in_banner / table_section)
+    if (req.body?.id && !Array.isArray(req.body?.items)) {
+      const oid = toObjectId(String(req.body.id))
+      if (!oid) {
+        res.status(400).json({ success: false, error: 'Valid location id required' })
+        return
+      }
+      const existing = await db.collection(COLLECTIONS.GAMES).findOne({ _id: oid })
+      if (!existing) {
+        res.status(404).json({ success: false, error: 'Location not found' })
+        return
+      }
+      const current = serializeGame(existing)
+      const placement = normalizeGamePlacement({
+        show_in_hero:
+          req.body.show_in_hero !== undefined ? Boolean(req.body.show_in_hero) : current.show_in_hero,
+        show_in_banner:
+          req.body.show_in_banner !== undefined
+            ? Boolean(req.body.show_in_banner)
+            : current.show_in_banner,
+        table_section:
+          req.body.table_section !== undefined ? req.body.table_section : current.table_section,
+      })
+      const isActive =
+        req.body.is_active !== undefined ? Boolean(req.body.is_active) : current.is_active
+      const updated = await db.collection(COLLECTIONS.GAMES).findOneAndUpdate(
+        { _id: oid },
+        {
+          $set: {
+            ...placement,
+            is_active: isActive,
+            updated_at: now,
+          },
+        },
+        { returnDocument: 'after' }
+      )
+      await logAudit({
+        username: req.user!.username,
+        action: 'UPDATE',
+        entity: 'games',
+        entityId: String(req.body.id),
+        summary: `Toggled ${current.name} (active=${isActive}, hero=${placement.show_in_hero}, banner=${placement.show_in_banner}, table=${placement.table_section})`,
+        req,
+      })
+      res.json({
+        success: true,
+        data: updated ? serializeGame(updated) : null,
+        message: `${current.name} updated`,
+      })
+      return
+    }
+
+    const items = Array.isArray(req.body?.items) ? req.body.items : []
+    if (items.length === 0) {
+      res.status(400).json({ success: false, error: 'items array or id is required' })
+      return
+    }
     await Promise.all(
       items.map((item: any, idx: number) => {
         const oid = toObjectId(String(item.id || ''))
@@ -388,12 +491,12 @@ router.patch('/admin/games', requireAdmin, async (req: AuthedRequest, res: Respo
       username: req.user!.username,
       action: 'REORDER',
       entity: 'games',
-      summary: `Reordered ${items.length} games`,
+      summary: `Reordered ${items.length} locations`,
       req,
     })
     res.json({ success: true, message: 'Display order updated' })
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error?.message || 'Failed to reorder games' })
+    res.status(500).json({ success: false, error: error?.message || 'Failed to update locations' })
   }
 })
 

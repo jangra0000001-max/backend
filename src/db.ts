@@ -67,6 +67,62 @@ export async function connectDb(): Promise<Db> {
   return cachedDb
 }
 
+export type TableSection = 'main_table_1' | 'main_table_2' | 'none'
+
+export function normalizeGamePlacement(raw: Record<string, any>) {
+  const showInHero =
+    typeof raw.show_in_hero === 'boolean'
+      ? raw.show_in_hero
+      : raw.section_type === 'hero_featured'
+  const showInBanner =
+    typeof raw.show_in_banner === 'boolean'
+      ? raw.show_in_banner
+      : raw.section_type === 'special_banner'
+  const tableSection: TableSection =
+    raw.table_section === 'main_table_1' ||
+    raw.table_section === 'main_table_2' ||
+    raw.table_section === 'none'
+      ? raw.table_section
+      : raw.section_type === 'main_table_1' || raw.section_type === 'main_table_2'
+      ? raw.section_type
+      : 'none'
+  const derivedSectionType =
+    tableSection !== 'none'
+      ? tableSection
+      : showInBanner
+      ? 'special_banner'
+      : 'hero_featured'
+
+  return {
+    show_in_hero: showInHero,
+    show_in_banner: showInBanner,
+    table_section: tableSection,
+    section_type: derivedSectionType,
+  }
+}
+
+export interface SerializedGame extends Record<string, any> {
+  id: string
+  name: string
+  slug: string
+  result_time: string
+  section_type: string
+  show_in_hero: boolean
+  show_in_banner: boolean
+  table_section: TableSection
+  display_order: number
+  is_active: boolean
+}
+
+export function serializeGame(doc: Record<string, any>): SerializedGame {
+  const base = serializeDoc(doc)
+  return {
+    ...base,
+    ...normalizeGamePlacement(base),
+    is_active: base.is_active !== false,
+  } as SerializedGame
+}
+
 export function serializeDoc<T extends Record<string, any>>(doc: T): T & { id: string } {
   const { _id, ...rest } = doc
   const out: Record<string, any> = {
