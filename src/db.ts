@@ -23,9 +23,15 @@ export const COLLECTIONS = {
 
 let cachedClient: MongoClient | null = null
 let cachedDb: Db | null = null
+let testDbOverride: Db | null = null
 let indexesReady = false
 
+export function setDbForTesting(db: Db | null) {
+  testDbOverride = db
+}
+
 export async function connectDb(): Promise<Db> {
+  if (testDbOverride) return testDbOverride
   if (cachedDb) return cachedDb
 
   const uri = process.env.MONGODB_URI
@@ -34,7 +40,8 @@ export async function connectDb(): Promise<Db> {
   }
 
   cachedClient = new MongoClient(uri, {
-    maxPoolSize: 15,
+    maxPoolSize: 20,
+    minPoolSize: 2,
     serverSelectionTimeoutMS: 8000,
   })
   await cachedClient.connect()
@@ -46,13 +53,23 @@ export async function connectDb(): Promise<Db> {
       cachedDb.collection(COLLECTIONS.GAMES).createIndex({ slug: 1 }, { unique: true }),
       cachedDb
         .collection(COLLECTIONS.GAMES)
+        .createIndex({ is_active: 1, display_order: 1, result_time: 1 }),
+      cachedDb
+        .collection(COLLECTIONS.GAMES)
         .createIndex({ section_type: 1, display_order: 1, result_time: 1 }),
       cachedDb
         .collection(COLLECTIONS.DAILY_RESULTS)
         .createIndex({ game_id: 1, result_date: 1 }, { unique: true }),
       cachedDb
         .collection(COLLECTIONS.DAILY_RESULTS)
+        .createIndex({ game_id: 1, status: 1, publish_at: 1, result_date: 1 }),
+      cachedDb
+        .collection(COLLECTIONS.DAILY_RESULTS)
         .createIndex({ result_date: 1, status: 1, publish_at: 1 }),
+      cachedDb
+        .collection(COLLECTIONS.DAILY_RESULTS)
+        .createIndex({ status: 1, publish_at: 1, result_date: 1 }),
+      cachedDb.collection(COLLECTIONS.DAILY_RESULTS).createIndex({ updated_at: -1 }),
       cachedDb.collection(COLLECTIONS.KHAIWAL_CARDS).createIndex({ is_active: 1, display_order: 1 }),
       cachedDb.collection(COLLECTIONS.INFO_BLOCKS).createIndex({ is_active: 1, display_order: 1 }),
       cachedDb.collection(COLLECTIONS.FAQS).createIndex({ is_active: 1, display_order: 1 }),

@@ -23,7 +23,24 @@ export function getJwtSecret(): string {
   return secret
 }
 
+const MAX_RATE_LIMIT_BUCKETS = 10_000
 const buckets = new Map<string, { count: number; resetAt: number }>()
+
+function pruneExpiredBuckets(now: number) {
+  if (buckets.size < 500) return
+  for (const [k, v] of buckets.entries()) {
+    if (v.resetAt <= now) buckets.delete(k)
+  }
+  while (buckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+    const oldest = buckets.keys().next().value
+    if (oldest === undefined) break
+    buckets.delete(oldest)
+  }
+}
+
+export function clearRateLimitBuckets() {
+  buckets.clear()
+}
 
 export function checkRateLimit(
   req: Request,
@@ -37,6 +54,8 @@ export function checkRateLimit(
     'unknown'
   const bucketKey = `${key}:${ip}`
   const now = Date.now()
+  pruneExpiredBuckets(now)
+
   const existing = buckets.get(bucketKey)
   if (!existing || existing.resetAt <= now) {
     buckets.set(bucketKey, { count: 1, resetAt: now + windowMs })
@@ -47,6 +66,48 @@ export function checkRateLimit(
     return { allowed: false, retryAfter: Math.max(1, Math.ceil((existing.resetAt - now) / 1000)) }
   }
   return { allowed: true, retryAfter: 0 }
+}
+
+export function createRateLimiter(key: string, maxRequests = 120, windowMs = 60_000) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const rate = checkRateLimit(req, key, maxRequests, windowMs)
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfter))
+      res.status(429).json({
+        success: false,
+        error: 'Too many requests. Please slow down and try again shortly.',
+      })
+      return
+    }
+    next()
+  }
+}
+
+function hasUnsafeMongoKey(obj: unknown, depth = 0): boolean {
+  if (!obj || typeof obj !== 'object' || depth > 8) return false
+  if (Array.isArray(obj)) {
+    return obj.some((item) => hasUnsafeMongoKey(item, depth + 1))
+  }
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (k.startsWith('$') || k.includes('.')) return true
+    if (hasUnsafeMongoKey(v, depth + 1)) return true
+  }
+  return false
+}
+
+/**
+ * Blocks MongoDB NoSQL injection operator payloads (e.g. `{ "$ne": "" }` or `{ "$gt": "" }`)
+ * in JSON bodies and query parameters.
+ */
+export function rejectMongoOperators(req: Request, res: Response, next: NextFunction): void {
+  if (hasUnsafeMongoKey(req.body) || hasUnsafeMongoKey(req.query)) {
+    res.status(400).json({
+      success: false,
+      error: 'Invalid request payload: disallowed operator keys detected',
+    })
+    return
+  }
+  next()
 }
 
 export function extractTokenUser(req: Request): AuthUser | null {

@@ -3,6 +3,7 @@ import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
 import { connectDb } from './db'
+import { rejectMongoOperators } from './middleware/auth'
 import publicRouter from './routes/public'
 import adminRouter from './routes/admin'
 
@@ -14,27 +15,46 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000,ht
   .map((o) => o.trim())
   .filter(Boolean)
 
+function isOriginAllowed(origin: string | undefined): boolean {
+  if (!origin) return true
+  if (allowedOrigins.includes('*') || allowedOrigins.includes(origin)) return true
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return true
+  // Allow configured suffix patterns like *.vercel.app if explicitly added to ALLOWED_ORIGINS
+  for (const rule of allowedOrigins) {
+    if (rule.startsWith('*.')) {
+      const suffix = rule.slice(1) // ".vercel.app"
+      try {
+        const host = new URL(origin).hostname
+        if (host.endsWith(suffix)) return true
+      } catch {
+        return false
+      }
+    }
+  }
+  return false
+}
+
 app.use(helmet({ crossOriginResourcePolicy: false }))
 app.use(
   cors({
     origin: (origin, cb) => {
-      if (!origin || allowedOrigins.includes(origin) || origin.startsWith('http://localhost:')) {
-        cb(null, true)
-        return
-      }
-      cb(null, true)
+      cb(null, isOriginAllowed(origin))
     },
     credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'If-None-Match'],
+    exposedHeaders: ['ETag', 'Retry-After'],
   })
 )
-app.use(express.json({ limit: '2mb' }))
+app.use(express.json({ limit: '1mb' }))
+app.use('/api', rejectMongoOperators)
 
 app.get('/health', async (_req, res) => {
   try {
     await connectDb()
     res.json({ ok: true, database: 'mongodb', status: 'healthy' })
   } catch (err: any) {
-    res.status(500).json({ ok: false, error: err?.message || 'DB unhealthy' })
+    res.status(500).json({ ok: false, error: process.env.NODE_ENV === 'production' ? 'DB unhealthy' : err?.message || 'DB unhealthy' })
   }
 })
 
@@ -43,7 +63,11 @@ app.use('/api', adminRouter)
 
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error('Unhandled backend error:', err)
-  res.status(500).json({ success: false, error: err?.message || 'Internal Server Error' })
+  const message =
+    process.env.NODE_ENV === 'production'
+      ? 'Internal Server Error'
+      : err?.message || 'Internal Server Error'
+  res.status(500).json({ success: false, error: message })
 })
 
 export function startServer() {

@@ -83,7 +83,12 @@ export function computeISTPublishAtISO(
 }
 
 export function normalizeTwoDigitNumber(value: unknown): string | null {
-  if (value === null || value === undefined) return null
+  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'object') {
+    return null
+  }
+  if (typeof value === 'number' && (!Number.isFinite(value) || !Number.isInteger(value))) {
+    return null
+  }
   const str = String(value).trim()
   if (!str || str === '-' || str === '--') return null
   if (!/^\d{1,2}$/.test(str)) return null
@@ -99,8 +104,41 @@ export function isResultPubliclyVisible(
   if (!row) return false
   if (row.status !== 'published') return false
   if (!normalizeTwoDigitNumber(row.result_number)) return false
-  if (!row.publish_at) return true
+  // Fail-closed: never leak records missing a valid publish_at timestamp
+  if (!row.publish_at) return false
   const publishMs = new Date(row.publish_at).getTime()
   if (Number.isNaN(publishMs)) return false
   return publishMs <= now.getTime()
+}
+
+/**
+ * Computes how many milliseconds remain until the next scheduled result reveal
+ * (or IST midnight rollover), so public caches expire at the exact millisecond
+ * a new result or new IST calendar day becomes visible.
+ */
+export function computeSmartCacheTtlMs(
+  rows: Array<Record<string, any>>,
+  defaultTtlMs = 30_000,
+  now: Date = new Date()
+): number {
+  const nowMs = now.getTime()
+  // Time until next IST midnight rollover (00:00:00 IST)
+  const istNowMs = nowMs + IST_OFFSET_MS
+  const msIntoISTDay = ((istNowMs % 86_400_000) + 86_400_000) % 86_400_000
+  const msUntilMidnight = 86_400_000 - msIntoISTDay
+
+  let minDelay = Math.min(defaultTtlMs, Math.max(250, msUntilMidnight))
+
+  for (const r of rows) {
+    if (r?.status !== 'published' || !r?.publish_at) continue
+    const publishMs = new Date(r.publish_at).getTime()
+    if (!Number.isNaN(publishMs) && publishMs > nowMs) {
+      const delta = publishMs - nowMs
+      if (delta < minDelay) {
+        minDelay = Math.max(250, delta)
+      }
+    }
+  }
+
+  return minDelay
 }
