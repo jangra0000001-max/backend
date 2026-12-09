@@ -18,7 +18,9 @@ interface RefChartItem {
 }
 
 function extractNextData(html: string): any {
-  const match = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/)
+  const match = html.match(
+    /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/
+  )
   if (!match) throw new Error('Could not find __NEXT_DATA__ in response HTML')
   return JSON.parse(match[1])?.props?.pageProps || {}
 }
@@ -33,7 +35,9 @@ async function fetchJsonProps(url: string): Promise<any> {
 }
 
 function parseRefDateToISO(ddmmyyyy: string): string | null {
-  const m = String(ddmmyyyy || '').trim().match(/^(\d{2})-(\d{2})-(\d{4})$/)
+  const m = String(ddmmyyyy || '')
+    .trim()
+    .match(/^(\d{2})-(\d{2})-(\d{4})$/)
   if (!m) return null
   return `${m[3]}-${m[2]}-${m[1]}`
 }
@@ -55,7 +59,9 @@ async function syncA7Satta() {
   // 1. Admin User
   const adminUsername = (process.env.ADMIN_USERNAME || 'admin').toLowerCase()
   const adminPassword = process.env.ADMIN_PASSWORD || 'admin123'
-  const existingAdmin = await db.collection(COLLECTIONS.ADMIN_USERS).findOne({ username: adminUsername })
+  const existingAdmin = await db
+    .collection(COLLECTIONS.ADMIN_USERS)
+    .findOne({ username: adminUsername })
   if (!existingAdmin) {
     const passwordHash = await bcrypt.hash(adminPassword, 10)
     await db.collection(COLLECTIONS.ADMIN_USERS).insertOne({
@@ -70,7 +76,11 @@ async function syncA7Satta() {
 
   // 2. Site Config
   const notifications: any[] = Array.isArray(homeProps.notifications) ? homeProps.notifications : []
-  const whatsappNotif = notifications.find((n) => String(n.title || '').toLowerCase().includes('whatsapp'))
+  const whatsappNotif = notifications.find((n) =>
+    String(n.title || '')
+      .toLowerCase()
+      .includes('whatsapp')
+  )
   const whatsappUrlMatch = String(whatsappNotif?.content || '').match(
     /https:\/\/www\.whatsapp\.com\/channel\/[^\s"']+/
   )
@@ -137,8 +147,8 @@ async function syncA7Satta() {
       sectionType === 'main_table_1' || sectionType === 'main_table_2'
         ? sectionType
         : slug === 'mohali-7'
-        ? 'main_table_2'
-        : 'none'
+          ? 'main_table_2'
+          : 'none'
 
     gameOps.push({
       updateOne: {
@@ -166,10 +176,22 @@ async function syncA7Satta() {
   }
 
   primaryList.forEach((item, idx) =>
-    pushGame(item.gameName, toSlug(item.gameName), item.createdAt || '05:15', 'special_banner', idx + 1)
+    pushGame(
+      item.gameName,
+      toSlug(item.gameName),
+      item.createdAt || '05:15',
+      'special_banner',
+      idx + 1
+    )
   )
   table1List.forEach((item, idx) =>
-    pushGame(item.gameName, toSlug(item.gameName), item.gameResultTime || '18:00', 'main_table_1', idx + 1)
+    pushGame(
+      item.gameName,
+      toSlug(item.gameName),
+      item.gameResultTime || '18:00',
+      'main_table_1',
+      idx + 1
+    )
   )
   table2List.forEach((item, idx) => {
     const slug = toSlug(item.gameName)
@@ -430,7 +452,8 @@ async function syncA7Satta() {
       },
       {
         question: 'What time Disawer result updates?',
-        answer: 'Disawer result updates daily at 5:15 AM IST and is displayed in the yellow banner.',
+        answer:
+          'Disawer result updates daily at 5:15 AM IST and is displayed in the yellow banner.',
         display_order: 2,
         is_active: true,
       },

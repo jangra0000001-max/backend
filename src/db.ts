@@ -70,7 +70,9 @@ export async function connectDb(): Promise<Db> {
         .collection(COLLECTIONS.DAILY_RESULTS)
         .createIndex({ status: 1, publish_at: 1, result_date: 1 }),
       cachedDb.collection(COLLECTIONS.DAILY_RESULTS).createIndex({ updated_at: -1 }),
-      cachedDb.collection(COLLECTIONS.KHAIWAL_CARDS).createIndex({ is_active: 1, display_order: 1 }),
+      cachedDb
+        .collection(COLLECTIONS.KHAIWAL_CARDS)
+        .createIndex({ is_active: 1, display_order: 1 }),
       cachedDb.collection(COLLECTIONS.INFO_BLOCKS).createIndex({ is_active: 1, display_order: 1 }),
       cachedDb.collection(COLLECTIONS.FAQS).createIndex({ is_active: 1, display_order: 1 }),
       cachedDb.collection(COLLECTIONS.BLOGS).createIndex({ slug: 1 }, { unique: true }),
@@ -88,9 +90,7 @@ export type TableSection = 'main_table_1' | 'main_table_2' | 'none'
 
 export function normalizeGamePlacement(raw: Record<string, any>) {
   const showInHero =
-    typeof raw.show_in_hero === 'boolean'
-      ? raw.show_in_hero
-      : raw.section_type === 'hero_featured'
+    typeof raw.show_in_hero === 'boolean' ? raw.show_in_hero : raw.section_type === 'hero_featured'
   const showInBanner =
     typeof raw.show_in_banner === 'boolean'
       ? raw.show_in_banner
@@ -101,14 +101,10 @@ export function normalizeGamePlacement(raw: Record<string, any>) {
     raw.table_section === 'none'
       ? raw.table_section
       : raw.section_type === 'main_table_1' || raw.section_type === 'main_table_2'
-      ? raw.section_type
-      : 'none'
+        ? raw.section_type
+        : 'none'
   const derivedSectionType =
-    tableSection !== 'none'
-      ? tableSection
-      : showInBanner
-      ? 'special_banner'
-      : 'hero_featured'
+    tableSection !== 'none' ? tableSection : showInBanner ? 'special_banner' : 'hero_featured'
 
   return {
     show_in_hero: showInHero,

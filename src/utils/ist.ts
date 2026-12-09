@@ -83,7 +83,12 @@ export function computeISTPublishAtISO(
 }
 
 export function normalizeTwoDigitNumber(value: unknown): string | null {
-  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'object') {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === 'boolean' ||
+    typeof value === 'object'
+  ) {
     return null
   }
   if (typeof value === 'number' && (!Number.isFinite(value) || !Number.isInteger(value))) {

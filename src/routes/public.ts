@@ -1,22 +1,15 @@
 import { Router, Request, Response } from 'express'
 import { ObjectId } from 'mongodb'
-import { COLLECTIONS, connectDb, serializeDoc, serializeGame } from '../db'
+import { COLLECTIONS, connectDb, serializeDoc } from '../db'
 import {
-  computeISTPublishAtISO,
   computeSmartCacheTtlMs,
   formatTime12h,
   getISTDateISO,
   isResultPubliclyVisible,
   normalizeTwoDigitNumber,
 } from '../utils/ist'
-import {
-  getCached,
-  getCacheVersion,
-  getConfigVersion,
-  invalidatePublicCache,
-  sendCachedJson,
-  setCached,
-} from '../utils/cache'
+import { getCached, invalidatePublicCache, sendCachedJson, setCached } from '../utils/cache'
+import { getFullPortal, getLivePortal, getMonthlyChart } from '../controllers/portal.controller'
 import { sanitizeRichText, sanitizeText, toSlug } from '../utils/validation'
 import {
   AuthedRequest,
@@ -107,210 +100,9 @@ const DEFAULT_PAGES = [
   },
 ]
 
-function enrichGamesWithDailyResults(
-  gamesDocs: any[],
-  resultsDocs: any[],
-  yesterdayIST: string,
-  todayIST: string,
-  now: Date
-) {
-  const resultMap = new Map<string, any>()
-  for (const r of resultsDocs) {
-    resultMap.set(`${r.game_id}:${r.result_date}`, r)
-  }
-
-  return gamesDocs.map((raw) => {
-    const g = serializeGame(raw)
-    const yRow = resultMap.get(`${g.id}:${yesterdayIST}`)
-    const tRow = resultMap.get(`${g.id}:${todayIST}`)
-    const yVisible = isResultPubliclyVisible(yRow, now)
-    const tVisible = isResultPubliclyVisible(tRow, now)
-
-    return {
-      id: g.id,
-      name: g.name,
-      slug: g.slug,
-      result_time: g.result_time,
-      time_display: formatTime12h(g.result_time),
-      section_type: g.section_type,
-      show_in_hero: g.show_in_hero,
-      show_in_banner: g.show_in_banner,
-      table_section: g.table_section,
-      display_order: g.display_order,
-      yesterday_result: yVisible ? normalizeTwoDigitNumber(yRow?.result_number) : null,
-      today_result: tVisible ? normalizeTwoDigitNumber(tRow?.result_number) : null,
-      is_waiting: !tVisible,
-    }
-  })
-}
-
-// GET /api/portal/live — Lightweight delta endpoint (~1-2KB) for 30s polling & Refresh button
-router.get('/portal/live', publicReadLimiter, async (req: Request, res: Response) => {
-  try {
-    const now = new Date()
-    const todayIST = getISTDateISO(0, now)
-    const cacheKey = `portal:live:${todayIST}`
-    const cached = getCached(cacheKey, now.getTime())
-    if (cached) {
-      sendCachedJson(req, res, cached, 3, 15)
-      return
-    }
-
-    const db = await connectDb()
-    const yesterdayIST = getISTDateISO(-1, now)
-    const [gamesDocs, resultsDocs] = await Promise.all([
-      db
-        .collection(COLLECTIONS.GAMES)
-        .find({ is_active: true })
-        .sort({ display_order: 1, result_time: 1 })
-        .toArray(),
-      db
-        .collection(COLLECTIONS.DAILY_RESULTS)
-        .find(
-          { result_date: { $in: [yesterdayIST, todayIST] } },
-          { projection: { game_id: 1, result_date: 1, result_number: 1, status: 1, publish_at: 1 } }
-        )
-        .toArray(),
-    ])
-
-    const enrichedGames = enrichGamesWithDailyResults(gamesDocs, resultsDocs, yesterdayIST, todayIST, now)
-    const payload = {
-      success: true,
-      data: {
-        heroFeatured: enrichedGames.filter((g) => g.show_in_hero),
-        specialBanner: enrichedGames.filter((g) => g.show_in_banner),
-        table1: enrichedGames.filter((g) => g.table_section === 'main_table_1'),
-        table2: enrichedGames.filter((g) => g.table_section === 'main_table_2'),
-        allGames: enrichedGames,
-        istMeta: {
-          today: todayIST,
-          yesterday: yesterdayIST,
-          serverTimeISO: now.toISOString(),
-          version: getCacheVersion(),
-          configVersion: getConfigVersion(),
-        },
-      },
-    }
-
-    const ttlMs = computeSmartCacheTtlMs(resultsDocs, 20_000, now)
-    const entry = setCached(cacheKey, payload, ttlMs, now.getTime())
-    sendCachedJson(req, res, entry, 3, 15)
-  } catch (error: any) {
-    console.error('Error loading live portal delta:', error)
-    res.status(500).json({ success: false, error: 'Failed to load live results' })
-  }
-})
-
-// GET /api/portal
-router.get('/portal', publicReadLimiter, async (req: Request, res: Response) => {
-  try {
-    const now = new Date()
-    const todayIST = getISTDateISO(0, now)
-    const cacheKey = `portal:full:${todayIST}`
-    const cached = getCached(cacheKey, now.getTime())
-    if (cached) {
-      sendCachedJson(req, res, cached, 5, 25)
-      return
-    }
-
-    const db = await connectDb()
-    const yesterdayIST = getISTDateISO(-1, now)
-    const currentYear = parseInt(todayIST.slice(0, 4), 10)
-
-    const [
-      configDoc,
-      gamesDocs,
-      resultsDocs,
-      khaiwalDocs,
-      infoDocs,
-      faqDocs,
-      blogDocs,
-      yearDocs,
-    ] = await Promise.all([
-      db.collection(COLLECTIONS.SITE_CONFIG).findOne({ _id: 'main' as any }),
-      db
-        .collection(COLLECTIONS.GAMES)
-        .find({ is_active: true })
-        .sort({ display_order: 1, result_time: 1 })
-        .toArray(),
-      db
-        .collection(COLLECTIONS.DAILY_RESULTS)
-        .find(
-          { result_date: { $in: [yesterdayIST, todayIST] } },
-          { projection: { game_id: 1, result_date: 1, result_number: 1, status: 1, publish_at: 1 } }
-        )
-        .toArray(),
-      db
-        .collection(COLLECTIONS.KHAIWAL_CARDS)
-        .find({ is_active: true })
-        .sort({ display_order: 1 })
-        .toArray(),
-      db
-        .collection(COLLECTIONS.INFO_BLOCKS)
-        .find({ is_active: true })
-        .sort({ display_order: 1 })
-        .toArray(),
-      db
-        .collection(COLLECTIONS.FAQS)
-        .find({ $or: [{ is_active: true }, { isActive: true }] })
-        .sort({ display_order: 1, displayOrder: 1 })
-        .toArray(),
-      db
-        .collection(COLLECTIONS.BLOGS)
-        .find({ $or: [{ is_published: true }, { isPublished: true }] })
-        .sort({ published_at: -1, publishedAt: -1 })
-        .limit(6)
-        .toArray(),
-      db
-        .collection(COLLECTIONS.DAILY_RESULTS)
-        .aggregate([
-          { $match: { status: 'published', publish_at: { $lte: now.toISOString() } } },
-          { $project: { year: { $substr: ['$result_date', 0, 4] } } },
-          { $group: { _id: '$year' } },
-        ])
-        .toArray(),
-    ])
-
-    const enrichedGames = enrichGamesWithDailyResults(gamesDocs, resultsDocs, yesterdayIST, todayIST, now)
-
-    const yearSet = new Set<number>([configDoc?.default_chart_year || currentYear])
-    for (const y of yearDocs) {
-      const yr = parseInt(String(y._id || ''), 10)
-      if (!Number.isNaN(yr)) yearSet.add(yr)
-    }
-
-    const payload = {
-      success: true,
-      data: {
-        siteConfig: configDoc ? serializeDoc(configDoc) : null,
-        heroFeatured: enrichedGames.filter((g) => g.show_in_hero),
-        specialBanner: enrichedGames.filter((g) => g.show_in_banner),
-        table1: enrichedGames.filter((g) => g.table_section === 'main_table_1'),
-        table2: enrichedGames.filter((g) => g.table_section === 'main_table_2'),
-        allGames: enrichedGames,
-        khaiwalCards: khaiwalDocs.map(serializeDoc),
-        infoBlocks: infoDocs.map(serializeDoc),
-        faqs: faqDocs.map(serializeDoc),
-        blogs: blogDocs.map(serializeDoc),
-        availableYears: Array.from(yearSet).sort((a, b) => b - a),
-        istMeta: {
-          today: todayIST,
-          yesterday: yesterdayIST,
-          serverTimeISO: now.toISOString(),
-          version: getCacheVersion(),
-          configVersion: getConfigVersion(),
-        },
-      },
-    }
-
-    const ttlMs = computeSmartCacheTtlMs(resultsDocs, 30_000, now)
-    const entry = setCached(cacheKey, payload, ttlMs, now.getTime())
-    sendCachedJson(req, res, entry, 5, 25)
-  } catch (error: any) {
-    console.error('Error loading portal data:', error)
-    res.status(500).json({ success: false, error: 'Failed to load portal data' })
-  }
-})
+// GET /api/portal/live & GET /api/portal (delegated to portal.controller -> portal.service)
+router.get('/portal/live', publicReadLimiter, getLivePortal)
+router.get('/portal', publicReadLimiter, getFullPortal)
 
 // GET /api/latest-settings
 router.get('/latest-settings', async (_req: Request, res: Response) => {
@@ -327,8 +119,7 @@ router.get('/latest-settings', async (_req: Request, res: Response) => {
         siteDescription: row?.seo_description || DEFAULT_SETTINGS.siteDescription,
         marqueeText: row?.marquee_text || DEFAULT_SETTINGS.siteDescription,
         footerContent: row?.footer_copyright || DEFAULT_SETTINGS.footerContent,
-        websiteIntroduction:
-          row?.hero_top_hindi_tagline || DEFAULT_SETTINGS.websiteIntroduction,
+        websiteIntroduction: row?.hero_top_hindi_tagline || DEFAULT_SETTINGS.websiteIntroduction,
         disclaimer: row?.footer_disclaimer || DEFAULT_SETTINGS.disclaimer,
         seoTitle: row?.seo_title || DEFAULT_SETTINGS.seoTitle,
         seoDescription: row?.seo_description || DEFAULT_SETTINGS.seoDescription,
@@ -341,126 +132,8 @@ router.get('/latest-settings', async (_req: Request, res: Response) => {
   }
 })
 
-// GET /api/charts/monthly
-router.get('/charts/monthly', publicReadLimiter, async (req: Request, res: Response) => {
-  try {
-    const now = new Date()
-    const todayIST = getISTDateISO(0, now)
-    const defaultYear = parseInt(todayIST.slice(0, 4), 10)
-    const defaultMonth = parseInt(todayIST.slice(5, 7), 10)
-    const month = parseInt(String(req.query.month || defaultMonth), 10)
-    const year = parseInt(String(req.query.year || defaultYear), 10)
-    const gameSlugFilter = req.query.game ? toSlug(String(req.query.game)) : ''
-
-    if (
-      Number.isNaN(month) ||
-      Number.isNaN(year) ||
-      month < 1 ||
-      month > 12 ||
-      year < 2000 ||
-      year > 2100
-    ) {
-      res.status(400).json({ success: false, error: 'Invalid month or year' })
-      return
-    }
-
-    const cacheKey = `charts:monthly:${year}:${month}:${gameSlugFilter || 'all'}:${todayIST}`
-    const cached = getCached(cacheKey, now.getTime())
-    if (cached) {
-      sendCachedJson(req, res, cached, 10, 50)
-      return
-    }
-
-    const mm = String(month).padStart(2, '0')
-    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
-    const startDate = `${year}-${mm}-01`
-    const endDate = `${year}-${mm}-${String(daysInMonth).padStart(2, '0')}`
-
-    const currentYear = parseInt(todayIST.slice(0, 4), 10)
-    const currentMonth = parseInt(todayIST.slice(5, 7), 10)
-    const currentDay = parseInt(todayIST.slice(8, 10), 10)
-    const isFutureMonth = year > currentYear || (year === currentYear && month > currentMonth)
-    const isCurrentMonth = year === currentYear && month === currentMonth
-    const maxDayToShow = isCurrentMonth ? currentDay : isFutureMonth ? 0 : daysInMonth
-
-    const db = await connectDb()
-    const gameQuery: Record<string, any> = { is_active: true }
-    if (gameSlugFilter) gameQuery.slug = gameSlugFilter
-
-    const [gamesDocs, resultsDocs] = await Promise.all([
-      db
-        .collection(COLLECTIONS.GAMES)
-        .find(gameQuery)
-        .sort({ display_order: 1, result_time: 1 })
-        .toArray(),
-      maxDayToShow > 0
-        ? db
-            .collection(COLLECTIONS.DAILY_RESULTS)
-            .find(
-              {
-                result_date: { $gte: startDate, $lte: endDate },
-                status: 'published',
-              },
-              { projection: { game_id: 1, result_date: 1, result_number: 1, status: 1, publish_at: 1 } }
-            )
-            .toArray()
-        : Promise.resolve([]),
-    ])
-
-    const games = gamesDocs.map(serializeGame)
-    const cellMap = new Map<string, string>()
-    for (const r of resultsDocs) {
-      if (!isResultPubliclyVisible(r, now)) continue
-      const normalized = normalizeTwoDigitNumber(r.result_number)
-      if (normalized) {
-        cellMap.set(`${r.game_id}:${r.result_date}`, normalized)
-      }
-    }
-
-    // Deduplicated partition: every active game appears in exactly one table (no duplicates, no silent drops)
-    const table1Games = games.filter(
-      (g) => g.table_section === 'main_table_1' || (g.show_in_banner && g.table_section !== 'main_table_2')
-    )
-    const table1Ids = new Set(table1Games.map((g) => g.id))
-    const table2Games = games.filter((g) => !table1Ids.has(g.id))
-
-    const rows = []
-    for (let day = 1; day <= maxDayToShow; day++) {
-      const dd = String(day).padStart(2, '0')
-      const isoDate = `${year}-${mm}-${dd}`
-      const values: Record<string, string> = {}
-      for (const g of games) {
-        values[g.id] = cellMap.get(`${g.id}:${isoDate}`) || '-'
-      }
-      rows.push({
-        day: dd,
-        dateLabel: `${dd}-${mm}`,
-        isoDate,
-        values,
-      })
-    }
-
-    const payload = {
-      success: true,
-      data: {
-        month,
-        year,
-        daysInMonth,
-        table1Games: table1Games.map((g) => ({ id: g.id, name: g.name, slug: g.slug })),
-        table2Games: table2Games.map((g) => ({ id: g.id, name: g.name, slug: g.slug })),
-        rows,
-      },
-    }
-
-    const ttlMs = isCurrentMonth
-      ? computeSmartCacheTtlMs(resultsDocs, 20_000, now)
-      : 120_000
-    const entry = setCached(cacheKey, payload, ttlMs, now.getTime())
-    sendCachedJson(req, res, entry, 10, 50)
-  } catch (error: any) {
-    res.status(500).json({ success: false, error: 'Failed to fetch monthly chart' })
-  }
-})
+// GET /api/charts/monthly (delegated to portal.controller -> portal.service)
+router.get('/charts/monthly', publicReadLimiter, getMonthlyChart)
 
 // GET /api/yearcharts
 router.get('/yearcharts', publicReadLimiter, async (req: Request, res: Response) => {
@@ -541,7 +214,7 @@ router.get('/yearcharts', publicReadLimiter, async (req: Request, res: Response)
 
     const entry = setCached(cacheKey, payload, 60_000, now.getTime())
     sendCachedJson(req, res, entry, 15, 60)
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ success: false, error: 'Failed to fetch year charts' })
   }
 })
@@ -617,7 +290,7 @@ router.get('/yearchart/:game/:year', publicReadLimiter, async (req: Request, res
     const ttlMs = isCurrentYear ? computeSmartCacheTtlMs(resultRows, 30_000, now) : 120_000
     const entry = setCached(cacheKey, payload, ttlMs, now.getTime())
     sendCachedJson(req, res, entry, 15, 60)
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ success: false, error: 'Failed to fetch year chart' })
   }
 })
@@ -740,7 +413,7 @@ router.get('/game-history/:slug', publicReadLimiter, async (req: Request, res: R
     )
     const entry = setCached(cacheKey, payload, ttlMs, now.getTime())
     sendCachedJson(req, res, entry, 10, 45)
-  } catch (error: any) {
+  } catch {
     res.status(500).json({ success: false, error: 'Failed to fetch history' })
   }
 })
@@ -793,11 +466,9 @@ router.get('/blogs/:slug', async (req: Request, res: Response) => {
     const slug = String(req.params.slug || '').toLowerCase()
     const isAdmin = extractTokenUser(req)?.role === 'admin'
     const db = await connectDb()
-    const doc = await db.collection(COLLECTIONS.BLOGS).findOne(
-      isAdmin
-        ? { slug }
-        : { slug, $or: [{ is_published: true }, { isPublished: true }] }
-    )
+    const doc = await db
+      .collection(COLLECTIONS.BLOGS)
+      .findOne(isAdmin ? { slug } : { slug, $or: [{ is_published: true }, { isPublished: true }] })
     if (!doc) {
       res.status(404).json({ success: false, error: 'Blog post not found' })
       return
@@ -814,9 +485,10 @@ router.post('/blogs', requireAdmin, async (req: AuthedRequest, res: Response) =>
     const slug = toSlug(sanitizeText(req.body?.slug || title))
     const content = sanitizeRichText(req.body?.content || '')
     if (title.length < 5 || !slug || content.length < 20) {
-      res
-        .status(400)
-        .json({ success: false, error: 'Title (min 5), valid slug, and content (min 20) are required' })
+      res.status(400).json({
+        success: false,
+        error: 'Title (min 5), valid slug, and content (min 20) are required',
+      })
       return
     }
 
@@ -837,7 +509,10 @@ router.post('/blogs', requireAdmin, async (req: AuthedRequest, res: Response) =>
       cover_image: sanitizeText(req.body.coverImage || req.body.cover_image || '/blog-charts.svg'),
       tags,
       author: sanitizeText(req.body.author || 'Editorial Team'),
-      is_published: req.body.isPublished !== undefined ? Boolean(req.body.isPublished) : req.body.is_published !== false,
+      is_published:
+        req.body.isPublished !== undefined
+          ? Boolean(req.body.isPublished)
+          : req.body.is_published !== false,
       published_at: now.toISOString(),
       created_at: now.toISOString(),
       updated_at: now.toISOString(),
@@ -868,25 +543,35 @@ router.put('/blogs/:slug', requireAdmin, async (req: AuthedRequest, res: Respons
     const title = sanitizeText(req.body?.title || '')
     const content = sanitizeRichText(req.body?.content || '')
     if (title.length < 5 || content.length < 20) {
-      res.status(400).json({ success: false, error: 'Title (min 5) and content (min 20) are required' })
+      res
+        .status(400)
+        .json({ success: false, error: 'Title (min 5) and content (min 20) are required' })
       return
     }
     const db = await connectDb()
     const oid = toObjectId(param)
-    const filter = oid ? { $or: [{ _id: oid }, { slug: param.toLowerCase() }] } : { slug: param.toLowerCase() }
+    const filter = oid
+      ? { $or: [{ _id: oid }, { slug: param.toLowerCase() }] }
+      : { slug: param.toLowerCase() }
     const update = {
       $set: {
         title,
         excerpt: sanitizeText(req.body.excerpt || ''),
         content,
-        cover_image: sanitizeText(req.body.coverImage || req.body.cover_image || '/blog-charts.svg'),
-        tags: Array.isArray(req.body.tags) ? req.body.tags.map((t: any) => sanitizeText(t)).filter(Boolean) : [],
+        cover_image: sanitizeText(
+          req.body.coverImage || req.body.cover_image || '/blog-charts.svg'
+        ),
+        tags: Array.isArray(req.body.tags)
+          ? req.body.tags.map((t: any) => sanitizeText(t)).filter(Boolean)
+          : [],
         author: sanitizeText(req.body.author || 'Editorial Team'),
         is_published: req.body.is_published !== undefined ? Boolean(req.body.is_published) : true,
         updated_at: new Date().toISOString(),
       },
     }
-    const result = await db.collection(COLLECTIONS.BLOGS).findOneAndUpdate(filter, update, { returnDocument: 'after' })
+    const result = await db
+      .collection(COLLECTIONS.BLOGS)
+      .findOneAndUpdate(filter, update, { returnDocument: 'after' })
     if (!result) {
       res.status(404).json({ success: false, error: 'Blog post not found' })
       return
@@ -911,7 +596,9 @@ router.delete('/blogs/:slug', requireAdmin, async (req: AuthedRequest, res: Resp
     const param = String(req.params.slug || '')
     const db = await connectDb()
     const oid = toObjectId(param)
-    const filter = oid ? { $or: [{ _id: oid }, { slug: param.toLowerCase() }] } : { slug: param.toLowerCase() }
+    const filter = oid
+      ? { $or: [{ _id: oid }, { slug: param.toLowerCase() }] }
+      : { slug: param.toLowerCase() }
     await db.collection(COLLECTIONS.BLOGS).deleteOne(filter)
     invalidatePublicCache({ configChanged: true })
     await logAudit({
@@ -949,7 +636,9 @@ router.post('/faqs', requireAdmin, async (req: AuthedRequest, res: Response) => 
     const question = sanitizeText(req.body?.question || '')
     const answer = sanitizeText(req.body?.answer || '')
     if (question.length < 5 || answer.length < 10) {
-      res.status(400).json({ success: false, error: 'Question (min 5) and answer (min 10) are required' })
+      res
+        .status(400)
+        .json({ success: false, error: 'Question (min 5) and answer (min 10) are required' })
       return
     }
     const db = await connectDb()
@@ -957,7 +646,8 @@ router.post('/faqs', requireAdmin, async (req: AuthedRequest, res: Response) => 
       question,
       answer,
       display_order: Number(req.body.displayOrder ?? req.body.display_order) || 0,
-      is_active: req.body.isActive !== undefined ? Boolean(req.body.isActive) : req.body.is_active !== false,
+      is_active:
+        req.body.isActive !== undefined ? Boolean(req.body.isActive) : req.body.is_active !== false,
       created_at: new Date().toISOString(),
     }
     const inserted = await db.collection(COLLECTIONS.FAQS).insertOne(doc)

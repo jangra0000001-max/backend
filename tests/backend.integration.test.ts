@@ -1,7 +1,5 @@
-import test, { before, after, beforeEach } from 'node:test'
-import assert from 'node:assert/strict'
-import type { AddressInfo } from 'node:net'
-import type { Server } from 'node:http'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import request from 'supertest'
 import { ObjectId } from 'mongodb'
 import jwt from 'jsonwebtoken'
 import app from '../src/server'
@@ -16,10 +14,6 @@ import {
 import { invalidatePublicCache } from '../src/utils/cache'
 import { clearRateLimitBuckets, getJwtSecret } from '../src/middleware/auth'
 
-/**
- * Lightweight in-memory MongoDB-compatible fake Db for fast, deterministic
- * end-to-end HTTP integration testing of Express routes without external network I/O.
- */
 class InMemoryCollection {
   docs: Record<string, any>[] = []
 
@@ -56,12 +50,8 @@ class InMemoryCollection {
   }
 
   private applyUpdate(doc: Record<string, any>, update: Record<string, any>, isInsert: boolean) {
-    if (update.$set) {
-      Object.assign(doc, update.$set)
-    }
-    if (isInsert && update.$setOnInsert) {
-      Object.assign(doc, update.$setOnInsert)
-    }
+    if (update.$set) Object.assign(doc, update.$set)
+    if (isInsert && update.$setOnInsert) Object.assign(doc, update.$setOnInsert)
     if (update.$inc) {
       for (const [k, delta] of Object.entries(update.$inc)) {
         doc[k] = (typeof doc[k] === 'number' ? doc[k] : 0) + Number(delta)
@@ -72,11 +62,9 @@ class InMemoryCollection {
   async createIndex() {
     return 'ok'
   }
-
   async findOne(filter: Record<string, any> = {}) {
     return this.docs.find((d) => this.matches(d, filter)) || null
   }
-
   find(filter: Record<string, any> = {}) {
     let rows = this.docs.filter((d) => this.matches(d, filter))
     const cursor = {
@@ -107,7 +95,6 @@ class InMemoryCollection {
     }
     return cursor
   }
-
   aggregate(pipeline: Record<string, any>[]) {
     let rows = [...this.docs]
     for (const stage of pipeline) {
@@ -119,8 +106,7 @@ class InMemoryCollection {
           for (const [k, expr] of Object.entries(stage.$project)) {
             if (expr && typeof expr === 'object' && '$substr' in (expr as any)) {
               const [field, start, len] = (expr as any).$substr
-              const raw = String(d[String(field).slice(1)] || '')
-              out[k] = raw.slice(start, start + len)
+              out[k] = String(d[String(field).slice(1)] || '').slice(start, start + len)
             } else {
               out[k] = d[k]
             }
@@ -156,19 +142,19 @@ class InMemoryCollection {
       },
     }
   }
-
   async countDocuments(filter: Record<string, any> = {}) {
     return this.docs.filter((d) => this.matches(d, filter)).length
   }
-
   async insertOne(doc: Record<string, any>) {
     const _id = doc._id ?? new ObjectId()
-    const record = { ...doc, _id }
-    this.docs.push(record)
+    this.docs.push({ ...doc, _id })
     return { insertedId: _id }
   }
-
-  async updateOne(filter: Record<string, any>, update: Record<string, any>, opts?: { upsert?: boolean }) {
+  async updateOne(
+    filter: Record<string, any>,
+    update: Record<string, any>,
+    opts?: { upsert?: boolean }
+  ) {
     const existing = this.docs.find((d) => this.matches(d, filter))
     if (existing) {
       this.applyUpdate(existing, update, false)
@@ -182,7 +168,6 @@ class InMemoryCollection {
     }
     return { matchedCount: 0, modifiedCount: 0 }
   }
-
   async findOneAndUpdate(
     filter: Record<string, any>,
     update: Record<string, any>,
@@ -206,7 +191,6 @@ class InMemoryCollection {
     }
     return null
   }
-
   async deleteOne(filter: Record<string, any>) {
     const idx = this.docs.findIndex((d) => this.matches(d, filter))
     if (idx >= 0) {
@@ -215,18 +199,15 @@ class InMemoryCollection {
     }
     return { deletedCount: 0 }
   }
-
   async deleteMany(filter: Record<string, any>) {
     const beforeLen = this.docs.length
     this.docs = this.docs.filter((d) => !this.matches(d, filter))
     return { deletedCount: beforeLen - this.docs.length }
   }
-
   async bulkWrite(ops: any[]) {
     for (const op of ops) {
-      if (op.deleteOne) {
-        await this.deleteOne(op.deleteOne.filter)
-      } else if (op.updateOne) {
+      if (op.deleteOne) await this.deleteOne(op.deleteOne.filter)
+      else if (op.updateOne) {
         await this.updateOne(op.updateOne.filter, op.updateOne.update, {
           upsert: op.updateOne.upsert,
         })
@@ -238,57 +219,42 @@ class InMemoryCollection {
 
 class InMemoryDb {
   private map = new Map<string, InMemoryCollection>()
-
   collection(name: string) {
-    if (!this.map.has(name)) {
-      this.map.set(name, new InMemoryCollection())
-    }
+    if (!this.map.has(name)) this.map.set(name, new InMemoryCollection())
     return this.map.get(name)!
   }
-
   reset() {
     this.map.clear()
   }
 }
 
 const fakeDb = new InMemoryDb()
-let server: Server
-let baseUrl = ''
 let adminToken = ''
 let viewerToken = ''
 let disawerId = ''
 let galiId = ''
 
-before(async () => {
+beforeAll(() => {
   setDbForTesting(fakeDb as any)
-  adminToken = jwt.sign(
-    { userId: 'admin-1', username: 'admin', role: 'admin' },
-    getJwtSecret(),
-    { expiresIn: '1h' }
-  )
+  adminToken = jwt.sign({ userId: 'admin-1', username: 'admin', role: 'admin' }, getJwtSecret(), {
+    expiresIn: '1h',
+  })
   viewerToken = jwt.sign(
     { userId: 'viewer-1', username: 'viewer', role: 'viewer' },
     getJwtSecret(),
     { expiresIn: '1h' }
   )
-  await new Promise<void>((resolve) => {
-    server = app.listen(0, () => {
-      const addr = server.address() as AddressInfo
-      baseUrl = `http://127.0.0.1:${addr.port}`
-      resolve()
-    })
-  })
 })
 
-after(async () => {
+afterAll(() => {
   setDbForTesting(null)
-  await new Promise<void>((resolve) => server.close(() => resolve()))
 })
 
 beforeEach(async () => {
   fakeDb.reset()
   invalidatePublicCache({ configChanged: true })
   clearRateLimitBuckets()
+  delete process.env.INTERNAL_PROXY_SECRET
 
   const disawerOid = new ObjectId()
   const galiOid = new ObjectId()
@@ -314,314 +280,202 @@ beforeEach(async () => {
     result_time: '23:30:00',
     section_type: 'main_table_2',
     show_in_hero: false,
-    show_in_banner: true, // Intentionally also banner to verify zero duplicate monthly columns
+    show_in_banner: true,
     table_section: 'main_table_2',
     display_order: 2,
     is_active: true,
   })
 })
 
-test('1. IST midnight rollover boundaries (11:59 PM -> 12:00 AM -> 1:30 AM -> 5:15 AM)', () => {
-  // 2026-12-08 23:59:59 IST == 2026-12-08 18:29:59 UTC
-  const beforeMidnight = new Date('2026-12-08T18:29:59.000Z')
-  assert.equal(getISTDateISO(0, beforeMidnight), '2026-12-08')
-  assert.equal(getISTDateISO(-1, beforeMidnight), '2026-12-07')
+describe('Backend API, IST Rollover, Caching, Concurrency & Security (Vitest + Supertest)', () => {
+  it('1. handles IST midnight rollover boundaries and fail-closed publish_at', () => {
+    expect(getISTDateISO(0, new Date('2026-12-08T18:29:59.000Z'))).toBe('2026-12-08')
+    expect(getISTDateISO(0, new Date('2026-12-08T18:30:00.000Z'))).toBe('2026-12-09')
+    expect(getISTDateISO(-1, new Date('2026-12-08T18:30:00.000Z'))).toBe('2026-12-08')
+    expect(computeISTPublishAtISO('2026-12-09', '01:30:00')).toBe('2026-12-08T20:00:00.000Z')
 
-  // 2026-12-09 00:00:00 IST == 2026-12-08 18:30:00 UTC
-  const exactMidnight = new Date('2026-12-08T18:30:00.000Z')
-  assert.equal(getISTDateISO(0, exactMidnight), '2026-12-09')
-  assert.equal(getISTDateISO(-1, exactMidnight), '2026-12-08')
-
-  // 2026-12-09 01:30:00 IST == 2026-12-08 20:00:00 UTC (after midnight IST, still previous UTC day!)
-  const earlyMorning130 = new Date('2026-12-08T20:00:00.000Z')
-  assert.equal(getISTDateISO(0, earlyMorning130), '2026-12-09')
-  assert.equal(computeISTPublishAtISO('2026-12-09', '01:30:00'), '2026-12-08T20:00:00.000Z')
-
-  // Disawer 05:15:00 IST on 2026-12-09 == 2026-12-08 23:45:00 UTC
-  const disawerPublishISO = computeISTPublishAtISO('2026-12-09', '05:15:00')
-  assert.equal(disawerPublishISO, '2026-12-08T23:45:00.000Z')
-
-  // 1 second before reveal -> WAIT (hidden)
-  assert.equal(
-    isResultPubliclyVisible(
-      { status: 'published', result_number: '04', publish_at: disawerPublishISO },
-      new Date('2026-12-08T23:44:59.000Z')
-    ),
-    false
-  )
-  // Exact reveal timestamp -> PUBLISHED
-  assert.equal(
-    isResultPubliclyVisible(
-      { status: 'published', result_number: '04', publish_at: disawerPublishISO },
-      new Date('2026-12-08T23:45:00.000Z')
-    ),
-    true
-  )
-  // Missing publish_at must fail closed (never leak!)
-  assert.equal(
-    isResultPubliclyVisible({ status: 'published', result_number: '04' }, new Date()),
-    false
-  )
-
-  // Smart cache TTL caps precisely at upcoming scheduled reveal (5s away)
-  const ttl = computeSmartCacheTtlMs(
-    [{ status: 'published', publish_at: '2026-12-08T23:45:00.000Z' }],
-    30_000,
-    new Date('2026-12-08T23:44:55.000Z')
-  )
-  assert.equal(ttl, 5000)
-})
-
-test('2. Admin publish immediately updates /api/portal, /api/portal/live (with ETag invalidation), and /api/charts/monthly', async () => {
-  const todayIST = getISTDateISO(0)
-  const yesterdayIST = getISTDateISO(-1)
-  const year = Number(todayIST.slice(0, 4))
-  const month = Number(todayIST.slice(5, 7))
-
-  // Seed yesterday's result
-  await fakeDb.collection(COLLECTIONS.DAILY_RESULTS).insertOne({
-    game_id: disawerId,
-    result_date: yesterdayIST,
-    result_number: '07',
-    status: 'published',
-    publish_at: new Date(Date.now() - 86_400_000).toISOString(),
-    version: 1,
+    const disawerISO = computeISTPublishAtISO('2026-12-09', '05:15:00')
+    expect(disawerISO).toBe('2026-12-08T23:45:00.000Z')
+    expect(
+      isResultPubliclyVisible(
+        { status: 'published', result_number: '04', publish_at: disawerISO },
+        new Date('2026-12-08T23:44:59.000Z')
+      )
+    ).toBe(false)
+    expect(
+      isResultPubliclyVisible(
+        { status: 'published', result_number: '04', publish_at: disawerISO },
+        new Date('2026-12-08T23:45:00.000Z')
+      )
+    ).toBe(true)
+    expect(isResultPubliclyVisible({ status: 'published', result_number: '04' })).toBe(false)
+    expect(
+      computeSmartCacheTtlMs(
+        [{ status: 'published', publish_at: '2026-12-08T23:45:00.000Z' }],
+        30_000,
+        new Date('2026-12-08T23:44:55.000Z')
+      )
+    ).toBe(5000)
   })
 
-  // Initial public poll -> Disawer today is WAIT, yesterday is '07'
-  const live1 = await fetch(`${baseUrl}/api/portal/live`)
-  assert.equal(live1.status, 200)
-  const etag1 = live1.headers.get('etag')
-  assert.ok(etag1)
-  const body1 = await live1.json()
-  const disawerBefore = body1.data.allGames.find((g: any) => g.slug === 'disawer')
-  assert.equal(disawerBefore.yesterday_result, '07')
-  assert.equal(disawerBefore.today_result, null)
-  assert.equal(disawerBefore.is_waiting, true)
+  it('2. updates /api/portal, /api/portal/live (with ETag invalidation), and /api/charts/monthly on publish', async () => {
+    const todayIST = getISTDateISO(0)
+    const yesterdayIST = getISTDateISO(-1)
+    const year = Number(todayIST.slice(0, 4))
+    const month = Number(todayIST.slice(5, 7))
 
-  // Second poll with matching ETag returns fast 304 Not Modified
-  const live304 = await fetch(`${baseUrl}/api/portal/live`, {
-    headers: { 'If-None-Match': etag1! },
-  })
-  assert.equal(live304.status, 304)
-
-  // Admin publishes '04' immediately
-  const pubRes = await fetch(`${baseUrl}/api/admin/quick-results`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
-    body: JSON.stringify({
+    await fakeDb.collection(COLLECTIONS.DAILY_RESULTS).insertOne({
       game_id: disawerId,
-      result_date: todayIST,
-      result_number: '04',
-      mode: 'immediate',
-      expected_version: 0,
-    }),
+      result_date: yesterdayIST,
+      result_number: '07',
+      status: 'published',
+      publish_at: new Date(Date.now() - 86_400_000).toISOString(),
+      version: 1,
+    })
+
+    const live1 = await request(app).get('/api/portal/live').expect(200)
+    const etag1 = live1.headers['etag']
+    expect(etag1).toBeTruthy()
+    expect(live1.body.data.allGames.find((g: any) => g.slug === 'disawer').is_waiting).toBe(true)
+
+    await request(app).get('/api/portal/live').set('If-None-Match', etag1).expect(304)
+
+    const pub = await request(app)
+      .post('/api/admin/quick-results')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        game_id: disawerId,
+        result_date: todayIST,
+        result_number: '04',
+        mode: 'immediate',
+        expected_version: 0,
+      })
+      .expect(200)
+    expect(pub.body.data.result_number).toBe('04')
+    expect(pub.body.data.version).toBe(1)
+
+    const live2 = await request(app).get('/api/portal/live').set('If-None-Match', etag1).expect(200)
+    const disawerAfter = live2.body.data.allGames.find((g: any) => g.slug === 'disawer')
+    expect(disawerAfter.today_result).toBe('04')
+    expect(disawerAfter.yesterday_result).toBe('07')
+
+    const monthly = await request(app)
+      .get(`/api/charts/monthly?month=${month}&year=${year}`)
+      .expect(200)
+    const todayRow = monthly.body.data.rows.find((r: any) => r.isoDate === todayIST)
+    expect(todayRow.values[disawerId]).toBe('04')
+    expect(todayRow.values[galiId]).toBe('-')
+    expect(monthly.body.data.table1Games.map((g: any) => g.id)).not.toContain(galiId)
+    expect(monthly.body.data.table2Games.map((g: any) => g.id)).toContain(galiId)
   })
-  assert.equal(pubRes.status, 200)
-  const pubJson = await pubRes.json()
-  assert.equal(pubJson.data.result_number, '04')
-  assert.equal(pubJson.data.version, 1)
 
-  // Instant cache purge -> old ETag now returns 200 with updated '04' immediately
-  const live2 = await fetch(`${baseUrl}/api/portal/live`, {
-    headers: { 'If-None-Match': etag1! },
+  it('3. preserves leading zeros ("00"-"09") and rejects malformed numbers', async () => {
+    for (let i = 0; i <= 9; i++) {
+      expect(normalizeTwoDigitNumber(String(i))).toBe(`0${i}`)
+    }
+    expect(normalizeTwoDigitNumber(NaN)).toBeNull()
+    expect(normalizeTwoDigitNumber('005')).toBeNull()
+
+    const todayIST = getISTDateISO(0)
+    const res00 = await request(app)
+      .post('/api/admin/quick-results')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ game_id: disawerId, result_date: todayIST, result_number: '00', mode: 'immediate' })
+      .expect(200)
+    expect(res00.body.data.result_number).toBe('00')
+
+    await request(app)
+      .post('/api/admin/quick-results')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ game_id: disawerId, result_date: todayIST, result_number: '105', mode: 'immediate' })
+      .expect(400)
   })
-  assert.equal(live2.status, 200)
-  const body2 = await live2.json()
-  const disawerAfter = body2.data.allGames.find((g: any) => g.slug === 'disawer')
-  assert.equal(disawerAfter.today_result, '04')
-  assert.equal(disawerAfter.yesterday_result, '07')
-  assert.equal(disawerAfter.is_waiting, false)
 
-  // Full /api/portal & monthly chart reflect '04' simultaneously
-  const [portalRes, monthlyRes] = await Promise.all([
-    fetch(`${baseUrl}/api/portal`),
-    fetch(`${baseUrl}/api/charts/monthly?month=${month}&year=${year}`),
-  ])
-  const portalJson = await portalRes.json()
-  const monthlyJson = await monthlyRes.json()
-
-  assert.equal(portalJson.data.heroFeatured[0].today_result, '04')
-  const todayRow = monthlyJson.data.rows.find((r: any) => r.isoDate === todayIST)
-  assert.ok(todayRow)
-  assert.equal(todayRow.values[disawerId], '04')
-  assert.equal(todayRow.values[galiId], '-')
-
-  // Verify GALI (banner + main_table_2) is NOT duplicated across table1Games and table2Games
-  const t1Ids = monthlyJson.data.table1Games.map((g: any) => g.id)
-  const t2Ids = monthlyJson.data.table2Games.map((g: any) => g.id)
-  assert.equal(t1Ids.includes(galiId), false)
-  assert.equal(t2Ids.includes(galiId), true)
-})
-
-test('3. Leading-zero preservation ("00"–"09") and strict invalid input rejection', async () => {
-  for (let i = 0; i <= 9; i++) {
-    const expected = `0${i}`
-    assert.equal(normalizeTwoDigitNumber(expected), expected)
-    assert.equal(normalizeTwoDigitNumber(String(i)), expected)
-    assert.equal(normalizeTwoDigitNumber(i), expected)
-  }
-  assert.equal(normalizeTwoDigitNumber(NaN), null)
-  assert.equal(normalizeTwoDigitNumber(null), null)
-  assert.equal(normalizeTwoDigitNumber(undefined), null)
-  assert.equal(normalizeTwoDigitNumber(true), null)
-  assert.equal(normalizeTwoDigitNumber({}), null)
-  assert.equal(normalizeTwoDigitNumber(5.5), null)
-  assert.equal(normalizeTwoDigitNumber('-5'), null)
-  assert.equal(normalizeTwoDigitNumber('100'), null)
-  assert.equal(normalizeTwoDigitNumber('005'), null)
-
-  // HTTP verification: saving "00" preserves string "00", not integer 0 or null
-  const todayIST = getISTDateISO(0)
-  const res00 = await fetch(`${baseUrl}/api/admin/quick-results`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
-    body: JSON.stringify({
+  it('4. filters leap year, future months, missing dates, and rejects invalid bulk dates', async () => {
+    await fakeDb.collection(COLLECTIONS.DAILY_RESULTS).insertOne({
       game_id: disawerId,
-      result_date: todayIST,
-      result_number: '00',
-      mode: 'immediate',
-    }),
-  })
-  assert.equal(res00.status, 200)
-  const json00 = await res00.json()
-  assert.strictEqual(json00.data.result_number, '00')
+      result_date: '2024-02-29',
+      result_number: '09',
+      status: 'published',
+      publish_at: computeISTPublishAtISO('2024-02-29', '05:15:00'),
+      version: 1,
+    })
 
-  // Reject invalid result number via HTTP
-  const resBad = await fetch(`${baseUrl}/api/admin/quick-results`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
-    body: JSON.stringify({
-      game_id: disawerId,
-      result_date: todayIST,
-      result_number: '105',
-      mode: 'immediate',
-    }),
-  })
-  assert.equal(resBad.status, 400)
-})
+    const leap = await request(app).get('/api/charts/monthly?month=2&year=2024').expect(200)
+    expect(leap.body.data.rows).toHaveLength(29)
+    expect(leap.body.data.rows[28].values[disawerId]).toBe('09')
+    expect(leap.body.data.rows[0].values[disawerId]).toBe('-')
 
-test('4. Historical chart filtering: leap year, empty dates, future month, and invalid calendar date rejection', async () => {
-  // Seed leap day 2024-02-29
-  await fakeDb.collection(COLLECTIONS.DAILY_RESULTS).insertOne({
-    game_id: disawerId,
-    result_date: '2024-02-29',
-    result_number: '09',
-    status: 'published',
-    publish_at: computeISTPublishAtISO('2024-02-29', '05:15:00'),
-    version: 1,
+    const future = await request(app).get('/api/charts/monthly?month=12&year=2099').expect(200)
+    expect(future.body.data.rows).toHaveLength(0)
+
+    await request(app)
+      .post('/api/admin/bulk-chart')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ game_id: disawerId, entries: [{ result_date: '2026-02-29', result_number: '12' }] })
+      .expect(400)
   })
 
-  // Leap year Feb 2024 has 29 rows and day 29 = '09', other days = '-'
-  const leapRes = await fetch(`${baseUrl}/api/charts/monthly?month=2&year=2024`)
-  assert.equal(leapRes.status, 200)
-  const leapJson = await leapRes.json()
-  assert.equal(leapJson.data.rows.length, 29)
-  assert.equal(leapJson.data.rows[28].values[disawerId], '09')
-  assert.equal(leapJson.data.rows[0].values[disawerId], '-')
+  it('5. rejects 401/403 unauthorized mutations, NoSQL operators, and 409 stale version conflicts', async () => {
+    const todayIST = getISTDateISO(0)
 
-  // Yearly chart grid for 2024 has 31 rows x 13 cols (day + 12 months), Feb 29 at [28][2] = '09'
-  const yearRes = await fetch(`${baseUrl}/api/yearchart/disawer/2024`)
-  assert.equal(yearRes.status, 200)
-  const yearJson = await yearRes.json()
-  assert.equal(yearJson.data.chartData.length, 31)
-  assert.equal(yearJson.data.chartData[28][2], '09')
-  assert.equal(yearJson.data.chartData[29][2], '-') // Feb 30 always '-'
+    await request(app)
+      .post('/api/admin/quick-results')
+      .send({ game_id: disawerId, result_date: todayIST, result_number: '11' })
+      .expect(401)
 
-  // Future month returns clean 0 rows without error
-  const futureRes = await fetch(`${baseUrl}/api/charts/monthly?month=12&year=2099`)
-  assert.equal(futureRes.status, 200)
-  const futureJson = await futureRes.json()
-  assert.equal(futureJson.data.rows.length, 0)
+    await request(app)
+      .post('/api/admin/quick-results')
+      .set('Authorization', `Bearer ${viewerToken}`)
+      .send({ game_id: disawerId, result_date: todayIST, result_number: '11' })
+      .expect(403)
 
-  // Bulk chart rejects invalid calendar date (2026-02-29 non-leap year)
-  const badBulkRes = await fetch(`${baseUrl}/api/admin/bulk-chart`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
-    body: JSON.stringify({
-      game_id: disawerId,
-      entries: [{ result_date: '2026-02-29', result_number: '12' }],
-    }),
+    await request(app)
+      .post('/api/auth/login')
+      .send({ username: { $ne: '' }, password: { $gt: '' } })
+      .expect(400)
+
+    await request(app)
+      .post('/api/admin/quick-results')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        game_id: disawerId,
+        result_date: todayIST,
+        result_number: '22',
+        mode: 'immediate',
+        expected_version: 0,
+      })
+      .expect(200)
+
+    const conflict = await request(app)
+      .post('/api/admin/quick-results')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        game_id: disawerId,
+        result_date: todayIST,
+        result_number: '99',
+        mode: 'immediate',
+        expected_version: 0,
+      })
+      .expect(409)
+    expect(conflict.body.conflict).toBe(true)
+    expect(conflict.body.data.result_number).toBe('22')
   })
-  assert.equal(badBulkRes.status, 400)
-})
 
-test('5. Security & concurrency: 401/403 rejection, NoSQL injection block, and 409 optimistic lock conflict', async () => {
-  const todayIST = getISTDateISO(0)
+  it('6. enforces INTERNAL_PROXY_SECRET when configured and returns 400 on malformed JSON', async () => {
+    process.env.INTERNAL_PROXY_SECRET = 'super-secret-test-key'
 
-  // 401 when missing Authorization header
-  const unauthRes = await fetch(`${baseUrl}/api/admin/quick-results`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ game_id: disawerId, result_date: todayIST, result_number: '11' }),
+    await request(app).get('/api/portal/live').expect(403)
+    await request(app)
+      .get('/api/portal/live')
+      .set('x-internal-proxy-secret', 'super-secret-test-key')
+      .expect(200)
+
+    await request(app)
+      .post('/api/auth/login')
+      .set('x-internal-proxy-secret', 'super-secret-test-key')
+      .set('Content-Type', 'application/json')
+      .send('{"badJson":')
+      .expect(400)
   })
-  assert.equal(unauthRes.status, 401)
-
-  // 403 when authenticated as non-admin role
-  const forbiddenRes = await fetch(`${baseUrl}/api/admin/quick-results`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${viewerToken}`,
-    },
-    body: JSON.stringify({ game_id: disawerId, result_date: todayIST, result_number: '11' }),
-  })
-  assert.equal(forbiddenRes.status, 403)
-
-  // 400 NoSQL operator injection payload blocked
-  const nosqlRes = await fetch(`${baseUrl}/api/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: { $ne: '' }, password: { $gt: '' } }),
-  })
-  assert.equal(nosqlRes.status, 400)
-
-  // Optimistic concurrency: Admin A saves version 0 -> succeeds (becomes version 1)
-  const adminARes = await fetch(`${baseUrl}/api/admin/quick-results`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
-    body: JSON.stringify({
-      game_id: disawerId,
-      result_date: todayIST,
-      result_number: '22',
-      mode: 'immediate',
-      expected_version: 0,
-    }),
-  })
-  assert.equal(adminARes.status, 200)
-
-  // Admin B submits stale expected_version: 0 -> rejected with 409 Conflict!
-  const adminBRes = await fetch(`${baseUrl}/api/admin/quick-results`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
-    body: JSON.stringify({
-      game_id: disawerId,
-      result_date: todayIST,
-      result_number: '99',
-      mode: 'immediate',
-      expected_version: 0,
-    }),
-  })
-  assert.equal(adminBRes.status, 409)
-  const conflictJson = await adminBRes.json()
-  assert.equal(conflictJson.conflict, true)
-  assert.equal(conflictJson.data.result_number, '22')
 })

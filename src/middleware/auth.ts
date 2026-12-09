@@ -49,7 +49,9 @@ export function checkRateLimit(
   windowMs = 60_000
 ): { allowed: boolean; retryAfter: number } {
   const ip =
-    String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+    String(req.headers['x-forwarded-for'] || '')
+      .split(',')[0]
+      .trim() ||
     req.ip ||
     'unknown'
   const bucketKey = `${key}:${ip}`
@@ -147,7 +149,9 @@ export async function logAudit(params: {
   try {
     const db = await connectDb()
     const ip =
-      String(params.req?.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+      String(params.req?.headers['x-forwarded-for'] || '')
+        .split(',')[0]
+        .trim() ||
       params.req?.ip ||
       'system'
     await db.collection(COLLECTIONS.AUDIT_LOGS).insertOne({

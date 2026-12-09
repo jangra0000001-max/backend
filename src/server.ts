@@ -4,13 +4,17 @@ import cors from 'cors'
 import helmet from 'helmet'
 import { connectDb } from './db'
 import { rejectMongoOperators } from './middleware/auth'
+import { errorHandler } from './middleware/error'
+import { logger, requestLogger } from './utils/logger'
 import publicRouter from './routes/public'
 import adminRouter from './routes/admin'
 
 const app = express()
 const PORT = Number(process.env.PORT || 5001)
 
-const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000,http://localhost:3001')
+const allowedOrigins = (
+  process.env.ALLOWED_ORIGINS || 'http://localhost:3000,http://localhost:3001'
+)
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean)
@@ -47,6 +51,7 @@ app.use(
   })
 )
 app.use(express.json({ limit: '1mb' }))
+app.use(requestLogger)
 app.use('/api', (req, res, next) => {
   const requiredSecret = process.env.INTERNAL_PROXY_SECRET
   if (requiredSecret && req.headers['x-internal-proxy-secret'] !== requiredSecret) {
@@ -62,31 +67,28 @@ app.get('/health', async (_req, res) => {
     await connectDb()
     res.json({ ok: true, database: 'mongodb', status: 'healthy' })
   } catch (err: any) {
-    res.status(500).json({ ok: false, error: process.env.NODE_ENV === 'production' ? 'DB unhealthy' : err?.message || 'DB unhealthy' })
+    res.status(500).json({
+      ok: false,
+      error:
+        process.env.NODE_ENV === 'production' ? 'DB unhealthy' : err?.message || 'DB unhealthy',
+    })
   }
 })
 
 app.use('/api', publicRouter)
 app.use('/api', adminRouter)
 
-app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  console.error('Unhandled backend error:', err)
-  const message =
-    process.env.NODE_ENV === 'production'
-      ? 'Internal Server Error'
-      : err?.message || 'Internal Server Error'
-  res.status(500).json({ success: false, error: message })
-})
+app.use(errorHandler)
 
 export function startServer() {
   return connectDb()
     .then(() => {
       app.listen(PORT, () => {
-        console.log(`A7SATTA standalone MongoDB backend listening on http://localhost:${PORT}`)
+        logger.info('backend_started', { port: PORT })
       })
     })
     .catch((err) => {
-      console.error('Failed to start backend server:', err)
+      logger.error('backend_start_failed', { error: err?.message || String(err) })
       process.exit(1)
     })
 }

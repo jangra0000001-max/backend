@@ -5,14 +5,13 @@ import { ObjectId } from 'mongodb'
 import { COLLECTIONS, connectDb, normalizeGamePlacement, serializeDoc, serializeGame } from '../db'
 import {
   computeISTPublishAtISO,
-  formatTime12h,
-  getISTDateISO,
   isValidISODate,
   normalizeTime24h,
   normalizeTwoDigitNumber,
 } from '../utils/ist'
 import { isValidHttpUrl, sanitizeText, toSlug } from '../utils/validation'
 import { invalidatePublicCache } from '../utils/cache'
+import { listQuickResults, upsertQuickResult } from '../controllers/results.controller'
 import {
   AuthedRequest,
   checkRateLimit,
@@ -25,12 +24,7 @@ import {
 const router = Router()
 const adminWriteLimiter = createRateLimiter('admin_write', 120, 60_000)
 
-const VALID_SECTIONS = new Set([
-  'hero_featured',
-  'special_banner',
-  'main_table_1',
-  'main_table_2',
-])
+const VALID_SECTIONS = new Set(['hero_featured', 'special_banner', 'main_table_1', 'main_table_2'])
 
 function toObjectId(id: string): ObjectId | null {
   try {
@@ -107,259 +101,9 @@ router.post('/auth/login', async (req: Request, res: Response) => {
   }
 })
 
-// Quick Results Live Console
-router.get('/admin/quick-results', requireAdmin, async (req: AuthedRequest, res: Response) => {
-  try {
-    const todayIST = getISTDateISO(0)
-    const dateParam = String(req.query.date || todayIST)
-    if (!isValidISODate(dateParam)) {
-      res.status(400).json({ success: false, error: 'Invalid date format (YYYY-MM-DD)' })
-      return
-    }
-
-    const [y, m, d] = dateParam.split('-').map(Number)
-    const yesterdayDate = new Date(Date.UTC(y, m - 1, d) - 86_400_000).toISOString().slice(0, 10)
-
-    const db = await connectDb()
-    const [gamesDocs, resultsDocs] = await Promise.all([
-      db
-        .collection(COLLECTIONS.GAMES)
-        .find({})
-        .sort({ result_time: 1, display_order: 1 })
-        .toArray(),
-      db
-        .collection(COLLECTIONS.DAILY_RESULTS)
-        .find({ result_date: { $in: [yesterdayDate, dateParam] } })
-        .toArray(),
-    ])
-
-    const map = new Map<string, any>()
-    for (const r of resultsDocs) {
-      map.set(`${r.game_id}:${r.result_date}`, r)
-    }
-
-    const games = gamesDocs.map((raw) => {
-      const g = serializeGame(raw)
-      const yRow = map.get(`${g.id}:${yesterdayDate}`)
-      const tRow = map.get(`${g.id}:${dateParam}`)
-      return {
-        game_id: g.id,
-        name: g.name,
-        slug: g.slug,
-        result_time: g.result_time,
-        time_display: formatTime12h(g.result_time),
-        section_type: g.section_type,
-        show_in_hero: g.show_in_hero,
-        show_in_banner: g.show_in_banner,
-        table_section: g.table_section,
-        is_active: g.is_active,
-        yesterday_number: yRow?.result_number || null,
-        today_id: tRow ? String(tRow._id) : null,
-        today_number: tRow?.result_number || '',
-        status: tRow?.status || 'pending',
-        publish_at: tRow?.publish_at || computeISTPublishAtISO(dateParam, g.result_time),
-        version: typeof tRow?.version === 'number' ? tRow.version : 0,
-      }
-    })
-
-    res.json({ success: true, data: { date: dateParam, yesterdayDate, games } })
-  } catch (error: any) {
-    res.status(500).json({ success: false, error: error?.message || 'Failed to load quick results' })
-  }
-})
-
-router.post(
-  '/admin/quick-results',
-  adminWriteLimiter,
-  requireAdmin,
-  async (req: AuthedRequest, res: Response) => {
-    try {
-      const gameId = typeof req.body?.game_id === 'string' ? req.body.game_id.trim() : ''
-      const resultDate =
-        typeof req.body?.result_date === 'string' ? req.body.result_date.trim() : ''
-      const mode = req.body?.mode === 'immediate' ? 'immediate' : 'scheduled'
-      const normalizedNum = normalizeTwoDigitNumber(req.body?.result_number)
-      const hasExpectedVersion =
-        req.body?.expected_version !== undefined &&
-        req.body?.expected_version !== null &&
-        Number.isInteger(Number(req.body.expected_version))
-      const expectedVersion = hasExpectedVersion ? Number(req.body.expected_version) : null
-
-      if (!gameId) {
-        res.status(400).json({ success: false, error: 'game_id is required' })
-        return
-      }
-      if (!isValidISODate(resultDate)) {
-        res.status(400).json({ success: false, error: 'Valid YYYY-MM-DD result_date is required' })
-        return
-      }
-      if (!normalizedNum) {
-        res
-          .status(400)
-          .json({ success: false, error: 'Result number must be a 2-digit number (00–99)' })
-        return
-      }
-
-      const oid = toObjectId(gameId)
-      if (!oid) {
-        res.status(400).json({ success: false, error: 'Invalid game_id' })
-        return
-      }
-
-      const db = await connectDb()
-      const game = await db.collection(COLLECTIONS.GAMES).findOne({ _id: oid })
-      if (!game) {
-        res.status(404).json({ success: false, error: 'Game not found' })
-        return
-      }
-
-      const publishAt =
-        mode === 'immediate'
-          ? new Date().toISOString()
-          : computeISTPublishAtISO(resultDate, game.result_time)
-
-      const nowISO = new Date().toISOString()
-      const collection = db.collection(COLLECTIONS.DAILY_RESULTS)
-
-      let saved: any = null
-      if (expectedVersion !== null) {
-        if (expectedVersion === 0) {
-          // Expect either no document yet or legacy document with version 0 / missing version
-          const existing = await collection.findOne({ game_id: gameId, result_date: resultDate })
-          if (existing && typeof existing.version === 'number' && existing.version > 0) {
-            res.status(409).json({
-              success: false,
-              conflict: true,
-              error: `Conflict: ${game.name} was already updated by another admin (current: ${existing.result_number}). Reloading latest data.`,
-              data: serializeDoc(existing),
-            })
-            return
-          }
-          if (!existing) {
-            try {
-              const inserted = await collection.insertOne({
-                game_id: gameId,
-                result_date: resultDate,
-                result_number: normalizedNum,
-                publish_at: publishAt,
-                status: 'published',
-                version: 1,
-                created_at: nowISO,
-                updated_at: nowISO,
-              })
-              saved = await collection.findOne({ _id: inserted.insertedId })
-            } catch (err: any) {
-              if (err?.code === 11000) {
-                const latest = await collection.findOne({
-                  game_id: gameId,
-                  result_date: resultDate,
-                })
-                res.status(409).json({
-                  success: false,
-                  conflict: true,
-                  error: `Conflict: ${game.name} was simultaneously updated by another admin.`,
-                  data: latest ? serializeDoc(latest) : null,
-                })
-                return
-              }
-              throw err
-            }
-          } else {
-            saved = await collection.findOneAndUpdate(
-              {
-                _id: existing._id,
-                $or: [{ version: 0 }, { version: { $exists: false } }],
-              },
-              {
-                $set: {
-                  result_number: normalizedNum,
-                  publish_at: publishAt,
-                  status: 'published',
-                  updated_at: nowISO,
-                },
-                $inc: { version: 1 },
-              },
-              { returnDocument: 'after' }
-            )
-            if (!saved) {
-              const latest = await collection.findOne({ game_id: gameId, result_date: resultDate })
-              res.status(409).json({
-                success: false,
-                conflict: true,
-                error: `Conflict: ${game.name} was modified concurrently. Please review latest value.`,
-                data: latest ? serializeDoc(latest) : null,
-              })
-              return
-            }
-          }
-        } else {
-          saved = await collection.findOneAndUpdate(
-            { game_id: gameId, result_date: resultDate, version: expectedVersion },
-            {
-              $set: {
-                result_number: normalizedNum,
-                publish_at: publishAt,
-                status: 'published',
-                updated_at: nowISO,
-              },
-              $inc: { version: 1 },
-            },
-            { returnDocument: 'after' }
-          )
-          if (!saved) {
-            const latest = await collection.findOne({ game_id: gameId, result_date: resultDate })
-            res.status(409).json({
-              success: false,
-              conflict: true,
-              error: `Conflict: ${game.name} was updated by another admin (latest: ${latest?.result_number || '--'}).`,
-              data: latest ? serializeDoc(latest) : null,
-            })
-            return
-          }
-        }
-      } else {
-        saved = await collection.findOneAndUpdate(
-          { game_id: gameId, result_date: resultDate },
-          {
-            $set: {
-              game_id: gameId,
-              result_date: resultDate,
-              result_number: normalizedNum,
-              publish_at: publishAt,
-              status: 'published',
-              updated_at: nowISO,
-            },
-            $inc: { version: 1 },
-            $setOnInsert: { created_at: nowISO },
-          },
-          { upsert: true, returnDocument: 'after' }
-        )
-      }
-
-      invalidatePublicCache()
-
-      await logAudit({
-        username: req.user!.username,
-        action: 'UPDATE',
-        entity: 'daily_results',
-        entityId: saved ? String(saved._id) : undefined,
-        summary: `${game.name} (${resultDate}) = ${normalizedNum} [${mode}]`,
-        req,
-      })
-
-      res.json({
-        success: true,
-        data: saved ? serializeDoc(saved) : null,
-        message:
-          mode === 'immediate'
-            ? `${game.name} published immediately (${normalizedNum})`
-            : `${game.name} scheduled for ${formatTime12h(game.result_time)} IST (${normalizedNum})`,
-      })
-    } catch (error: any) {
-      res.status(500).json({ success: false, error: 'Failed to save result' })
-    }
-  }
-)
+// Quick Results Live Console (delegated to results.controller -> results.service)
+router.get('/admin/quick-results', requireAdmin, listQuickResults)
+router.post('/admin/quick-results', adminWriteLimiter, requireAdmin, upsertQuickResult)
 
 // Games Manager
 router.get('/admin/games', requireAdmin, async (_req: AuthedRequest, res: Response) => {
@@ -472,31 +216,31 @@ router.put('/admin/games', requireAdmin, async (req: AuthedRequest, res: Respons
     }
 
     // Preserve unique immutable slug & existing name unless explicitly verified unique
-    const nextName = req.body?.name
-      ? sanitizeText(req.body.name).toUpperCase()
-      : existing.name
+    const nextName = req.body?.name ? sanitizeText(req.body.name).toUpperCase() : existing.name
 
     const placement = normalizeGamePlacement({
       show_in_hero:
         req.body?.show_in_hero !== undefined
           ? Boolean(req.body.show_in_hero)
-          : existing.show_in_hero ?? existing.section_type === 'hero_featured',
+          : (existing.show_in_hero ?? existing.section_type === 'hero_featured'),
       show_in_banner:
         req.body?.show_in_banner !== undefined
           ? Boolean(req.body.show_in_banner)
-          : existing.show_in_banner ?? existing.section_type === 'special_banner',
+          : (existing.show_in_banner ?? existing.section_type === 'special_banner'),
       table_section:
         req.body?.table_section !== undefined
           ? req.body.table_section
-          : existing.table_section ??
+          : (existing.table_section ??
             (existing.section_type === 'main_table_1' || existing.section_type === 'main_table_2'
               ? existing.section_type
-              : 'none'),
+              : 'none')),
       section_type: req.body?.section_type || existing.section_type,
     })
 
     const displayOrder =
-      req.body?.display_order !== undefined ? Number(req.body.display_order) || 0 : existing.display_order || 0
+      req.body?.display_order !== undefined
+        ? Number(req.body.display_order) || 0
+        : existing.display_order || 0
     const isActive =
       req.body?.is_active !== undefined ? Boolean(req.body.is_active) : existing.is_active !== false
 
@@ -555,7 +299,9 @@ router.patch('/admin/games', requireAdmin, async (req: AuthedRequest, res: Respo
       const current = serializeGame(existing)
       const placement = normalizeGamePlacement({
         show_in_hero:
-          req.body.show_in_hero !== undefined ? Boolean(req.body.show_in_hero) : current.show_in_hero,
+          req.body.show_in_hero !== undefined
+            ? Boolean(req.body.show_in_hero)
+            : current.show_in_hero,
         show_in_banner:
           req.body.show_in_banner !== undefined
             ? Boolean(req.body.show_in_banner)
@@ -999,7 +745,10 @@ router.get('/admin/bulk-chart', requireAdmin, async (req: AuthedRequest, res: Re
       year < 2000 ||
       year > 2100
     ) {
-      res.status(400).json({ success: false, error: 'Valid game_id, month (1-12), and year (2000-2100) required' })
+      res.status(400).json({
+        success: false,
+        error: 'Valid game_id, month (1-12), and year (2000-2100) required',
+      })
       return
     }
 
@@ -1063,9 +812,7 @@ router.post('/admin/bulk-chart', requireAdmin, async (req: AuthedRequest, res: R
     for (const entry of entries) {
       const resultDate = String(entry?.result_date || '').trim()
       if (!isValidISODate(resultDate)) {
-        res
-          .status(400)
-          .json({ success: false, error: `Invalid calendar date "${resultDate}"` })
+        res.status(400).json({ success: false, error: `Invalid calendar date "${resultDate}"` })
         return
       }
       const rawNum = String(entry?.result_number ?? '').trim()
