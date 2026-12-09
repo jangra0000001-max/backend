@@ -47,6 +47,14 @@ app.use(
   })
 )
 app.use(express.json({ limit: '1mb' }))
+app.use('/api', (req, res, next) => {
+  const requiredSecret = process.env.INTERNAL_PROXY_SECRET
+  if (requiredSecret && req.headers['x-internal-proxy-secret'] !== requiredSecret) {
+    res.status(403).json({ success: false, error: 'Forbidden: Direct API access is disabled' })
+    return
+  }
+  next()
+})
 app.use('/api', rejectMongoOperators)
 
 app.get('/health', async (_req, res) => {
