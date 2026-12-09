@@ -20,7 +20,8 @@ export function getISTDateISO(offsetDays = 0, baseDate: Date = new Date()): stri
   return `${y}-${m}-${d}`
 }
 
-export function isValidISODate(dateStr: string): boolean {
+export function isValidISODate(dateStr: string | null | undefined): boolean {
+  if (typeof dateStr !== 'string') return false
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim())
   if (!match) return false
   const [, yStr, mStr, dStr] = match
@@ -31,8 +32,10 @@ export function isValidISODate(dateStr: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
 }
 
-export function normalizeTime24h(timeStr: string): string | null {
+export function normalizeTime24h(timeStr: string | null | undefined): string | null {
+  if (typeof timeStr !== 'string') return null
   const clean = timeStr.trim()
+  if (!clean) return null
   const match24 = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(clean)
   if (match24) {
     const h = Number(match24[1])
@@ -57,7 +60,7 @@ export function normalizeTime24h(timeStr: string): string | null {
 }
 
 export function formatTime12h(timeStr: string | null | undefined): string {
-  if (!timeStr) return '--'
+  if (typeof timeStr !== 'string' || !timeStr.trim()) return '--'
   const m = /^(\d{1,2}):(\d{2})/.exec(timeStr.trim())
   if (!m) return timeStr
   const h24 = Number(m[1])
@@ -68,7 +71,10 @@ export function formatTime12h(timeStr: string | null | undefined): string {
   return `${h12}:${min} ${period}`
 }
 
-export function computeISTPublishAtISO(resultDateISO: string, timeStr: string): string {
+export function computeISTPublishAtISO(
+  resultDateISO: string,
+  timeStr: string | null | undefined
+): string {
   const [y, m, d] = resultDateISO.split('-').map(Number)
   const normTime = normalizeTime24h(timeStr) || '00:00:00'
   const [hh, mm, ss] = normTime.split(':').map(Number)

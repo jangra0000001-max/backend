@@ -134,6 +134,8 @@ export function serializeDoc<T extends Record<string, any>>(doc: T): T & { id: s
     out.is_published = out.isPublished
   if (out.display_order === undefined && out.displayOrder !== undefined)
     out.display_order = out.displayOrder
+  if (out.result_time === undefined && out.resultTime !== undefined)
+    out.result_time = out.resultTime
   if (out.cover_image === undefined && out.coverImage !== undefined)
     out.cover_image = out.coverImage
   if (out.published_at === undefined && out.publishedAt !== undefined)
