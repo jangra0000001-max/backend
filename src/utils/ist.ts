@@ -1,0 +1,100 @@
+const IST_OFFSET_MS = 330 * 60 * 1000
+
+export function getISTParts(baseDate: Date = new Date()) {
+  const ist = new Date(baseDate.getTime() + IST_OFFSET_MS)
+  return {
+    year: ist.getUTCFullYear(),
+    month: ist.getUTCMonth() + 1,
+    day: ist.getUTCDate(),
+    hour: ist.getUTCHours(),
+    minute: ist.getUTCMinutes(),
+    second: ist.getUTCSeconds(),
+  }
+}
+
+export function getISTDateISO(offsetDays = 0, baseDate: Date = new Date()): string {
+  const ist = new Date(baseDate.getTime() + IST_OFFSET_MS + offsetDays * 86_400_000)
+  const y = ist.getUTCFullYear()
+  const m = String(ist.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(ist.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+export function isValidISODate(dateStr: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim())
+  if (!match) return false
+  const [, yStr, mStr, dStr] = match
+  const y = Number(yStr)
+  const m = Number(mStr)
+  const d = Number(dStr)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+
+export function normalizeTime24h(timeStr: string): string | null {
+  const clean = timeStr.trim()
+  const match24 = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(clean)
+  if (match24) {
+    const h = Number(match24[1])
+    const m = Number(match24[2])
+    const s = Number(match24[3] || 0)
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59 && s >= 0 && s <= 59) {
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    }
+    return null
+  }
+  const match12 = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(clean)
+  if (match12) {
+    let h = Number(match12[1])
+    const m = Number(match12[2])
+    const period = match12[3].toUpperCase()
+    if (h < 1 || h > 12 || m < 0 || m > 59) return null
+    if (period === 'AM' && h === 12) h = 0
+    if (period === 'PM' && h !== 12) h += 12
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00`
+  }
+  return null
+}
+
+export function formatTime12h(timeStr: string | null | undefined): string {
+  if (!timeStr) return '--'
+  const m = /^(\d{1,2}):(\d{2})/.exec(timeStr.trim())
+  if (!m) return timeStr
+  const h24 = Number(m[1])
+  const min = m[2]
+  if (Number.isNaN(h24) || h24 < 0 || h24 > 23) return timeStr
+  const period = h24 >= 12 ? 'PM' : 'AM'
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12
+  return `${h12}:${min} ${period}`
+}
+
+export function computeISTPublishAtISO(resultDateISO: string, timeStr: string): string {
+  const [y, m, d] = resultDateISO.split('-').map(Number)
+  const normTime = normalizeTime24h(timeStr) || '00:00:00'
+  const [hh, mm, ss] = normTime.split(':').map(Number)
+  const utcMs = Date.UTC(y, m - 1, d, hh, mm, ss) - IST_OFFSET_MS
+  return new Date(utcMs).toISOString()
+}
+
+export function normalizeTwoDigitNumber(value: unknown): string | null {
+  if (value === null || value === undefined) return null
+  const str = String(value).trim()
+  if (!str || str === '-' || str === '--') return null
+  if (!/^\d{1,2}$/.test(str)) return null
+  const num = Number(str)
+  if (Number.isNaN(num) || num < 0 || num > 99) return null
+  return String(num).padStart(2, '0')
+}
+
+export function isResultPubliclyVisible(
+  row: Record<string, any> | null | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!row) return false
+  if (row.status !== 'published') return false
+  if (!normalizeTwoDigitNumber(row.result_number)) return false
+  if (!row.publish_at) return true
+  const publishMs = new Date(row.publish_at).getTime()
+  if (Number.isNaN(publishMs)) return false
+  return publishMs <= now.getTime()
+}
