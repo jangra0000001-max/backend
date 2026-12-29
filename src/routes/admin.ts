@@ -418,6 +418,15 @@ function parseKhaiwalBody(body: any) {
         }))
         .filter((t: { label: string; time: string }) => t.label && t.time)
     : []
+  const rateListTitle = sanitizeText(body?.rate_list_title || '')
+  const rates = Array.isArray(body?.rates)
+    ? body.rates
+        .map((r: any) => ({
+          label: sanitizeText(r?.label || ''),
+          value: sanitizeText(r?.value || ''),
+        }))
+        .filter((r: { label: string; value: string }) => r.label || r.value)
+    : []
 
   if (!name || name.length < 2) return { error: 'Khaiwal name is required' }
   if (!ctaUrl || !isValidHttpUrl(ctaUrl)) return { error: 'Valid HTTP/HTTPS CTA URL is required' }
@@ -429,6 +438,8 @@ function parseKhaiwalBody(body: any) {
       name,
       crown_count: crownCount,
       timings,
+      rate_list_title: rateListTitle,
+      rates,
       cta_label: ctaLabel,
       cta_url: ctaUrl,
       display_order: displayOrder,

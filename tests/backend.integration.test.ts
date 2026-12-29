@@ -478,4 +478,49 @@ describe('Backend API, IST Rollover, Caching, Concurrency & Security (Vitest + S
       .send('{"badJson":')
       .expect(400)
   })
+
+  it('7. supports optional dynamic rate_list_title and rates on Khaiwal cards', async () => {
+    // Without rates -> backward-compatible, stores empty array
+    const noRateRes = await request(app)
+      .post('/api/admin/khaiwals')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'ALPHA KHAIWAL',
+        cta_url: 'https://wa.me/919999999999',
+        timings: [{ label: 'GALI', time: '11:25 pm' }],
+        display_order: 1,
+      })
+      .expect(201)
+    expect(noRateRes.body.data.rates).toEqual([])
+    expect(noRateRes.body.data.rate_list_title).toBe('')
+
+    // With rates -> sanitizes, strips empty rows, and exposes on /api/portal
+    const withRateRes = await request(app)
+      .post('/api/admin/khaiwals')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'YES BHAI KHAIWAL',
+        cta_url: 'https://wa.me/919999999999',
+        timings: [{ label: 'GALI', time: '11:25 pm' }],
+        rate_list_title: '<b>🤑 Rate list 💸</b>',
+        rates: [
+          { label: 'जोड़ी रेट 10', value: '960' },
+          { label: '   ', value: '' },
+          { label: '<script>x</script>हरूफ रेट 100', value: '960' },
+        ],
+        display_order: 2,
+      })
+      .expect(201)
+    expect(withRateRes.body.data.rate_list_title).toBe('🤑 Rate list 💸')
+    expect(withRateRes.body.data.rates).toEqual([
+      { label: 'जोड़ी रेट 10', value: '960' },
+      { label: 'हरूफ रेट 100', value: '960' },
+    ])
+
+    const portalRes = await request(app).get('/api/portal').expect(200)
+    const cards = portalRes.body.data.khaiwalCards
+    expect(cards).toHaveLength(2)
+    expect(cards[0].rates).toEqual([])
+    expect(cards[1].rates).toHaveLength(2)
+  })
 })
