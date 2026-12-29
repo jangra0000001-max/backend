@@ -8,9 +8,11 @@ import {
   computeISTPublishAtISO,
   computeSmartCacheTtlMs,
   getISTDateISO,
+  isBeforeISTNoon,
   isResultPubliclyVisible,
   normalizeTwoDigitNumber,
 } from '../src/utils/ist'
+import { enrichGamesWithDailyResults } from '../src/services/portal.service'
 import { invalidatePublicCache } from '../src/utils/cache'
 import { clearRateLimitBuckets, getJwtSecret } from '../src/middleware/auth'
 
@@ -522,5 +524,95 @@ describe('Backend API, IST Rollover, Caching, Concurrency & Security (Vitest + S
     expect(cards).toHaveLength(2)
     expect(cards[0].rates).toEqual([])
     expect(cards[1].rates).toHaveLength(2)
+  })
+
+  it('8. holds yesterday late-night hero result until 12:00 PM IST noon then switches to WAIT', () => {
+    const galiDoc = {
+      _id: new ObjectId(galiId),
+      name: 'GALI',
+      slug: 'gali',
+      result_time: '23:50:00',
+      section_type: 'hero_featured',
+      show_in_hero: true,
+      show_in_banner: false,
+      table_section: 'main_table_2',
+      display_order: 1,
+      is_active: true,
+    }
+    const yRowOnly = [
+      {
+        game_id: galiId,
+        result_date: '2026-12-29',
+        result_number: '42',
+        status: 'published',
+        // Admin published Dec 29 result late at 12:20 AM IST on Dec 30 (2026-12-29T18:50:00.000Z)
+        publish_at: '2026-12-29T18:50:00.000Z',
+      },
+    ]
+
+    // Boundary checks on IST noon
+    expect(isBeforeISTNoon(new Date('2026-12-29T18:50:00.000Z'))).toBe(true) // 00:20 IST
+    expect(isBeforeISTNoon(new Date('2026-12-30T06:29:59.000Z'))).toBe(true) // 11:59:59 IST
+    expect(isBeforeISTNoon(new Date('2026-12-30T06:30:00.000Z'))).toBe(false) // 12:00:00 IST
+    expect(isBeforeISTNoon(new Date('2026-12-30T15:27:00.000Z'))).toBe(false) // 20:57 IST
+
+    // Smart cache TTL caps precisely at 12:00:00 PM IST noon (5s away)
+    expect(computeSmartCacheTtlMs([], 30_000, new Date('2026-12-30T06:29:55.000Z'))).toBe(5000)
+
+    // 12:20 AM IST on Dec 30 -> hero shows '42' (holdover), table today stays null / waiting
+    const at1220AM = enrichGamesWithDailyResults(
+      [galiDoc],
+      yRowOnly,
+      '2026-12-29',
+      '2026-12-30',
+      new Date('2026-12-29T18:50:00.000Z')
+    )[0]
+    expect(at1220AM.yesterday_result).toBe('42')
+    expect(at1220AM.today_result).toBeNull()
+    expect(at1220AM.hero_result).toBe('42')
+    expect(at1220AM.hero_is_holdover).toBe(true)
+    expect(at1220AM.is_waiting).toBe(true)
+
+    // 11:59:59 AM IST on Dec 30 -> still held in hero
+    const beforeNoon = enrichGamesWithDailyResults(
+      [galiDoc],
+      yRowOnly,
+      '2026-12-29',
+      '2026-12-30',
+      new Date('2026-12-30T06:29:59.000Z')
+    )[0]
+    expect(beforeNoon.hero_result).toBe('42')
+    expect(beforeNoon.hero_is_holdover).toBe(true)
+
+    // 12:00:00 PM IST on Dec 30 -> hero flips to null (WAIT)
+    const atNoon = enrichGamesWithDailyResults(
+      [galiDoc],
+      yRowOnly,
+      '2026-12-29',
+      '2026-12-30',
+      new Date('2026-12-30T06:30:00.000Z')
+    )[0]
+    expect(atNoon.hero_result).toBeNull()
+    expect(atNoon.hero_is_holdover).toBe(false)
+
+    // If today's result IS published before noon, today immediately takes precedence
+    const withToday = enrichGamesWithDailyResults(
+      [galiDoc],
+      [
+        ...yRowOnly,
+        {
+          game_id: galiId,
+          result_date: '2026-12-30',
+          result_number: '08',
+          status: 'published',
+          publish_at: '2026-12-30T01:00:00.000Z',
+        },
+      ],
+      '2026-12-29',
+      '2026-12-30',
+      new Date('2026-12-30T05:00:00.000Z')
+    )[0]
+    expect(withToday.hero_result).toBe('08')
+    expect(withToday.hero_is_holdover).toBe(false)
   })
 })

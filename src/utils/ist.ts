@@ -116,10 +116,21 @@ export function isResultPubliclyVisible(
   return publishMs <= now.getTime()
 }
 
+const IST_NOON_MS = 12 * 60 * 60 * 1000
+
 /**
- * Computes how many milliseconds remain until the next scheduled result reveal
- * (or IST midnight rollover), so public caches expire at the exact millisecond
- * a new result or new IST calendar day becomes visible.
+ * Returns true when the current IST wall-clock time is strictly before 12:00:00 PM (00:00–11:59:59 IST).
+ * Used to keep late-night published results (e.g. GALI at 11:50 PM / 12:20 AM) visible in the
+ * hero highlight until noon IST before flipping to WAIT.
+ */
+export function isBeforeISTNoon(now: Date = new Date()): boolean {
+  return getISTParts(now).hour < 12
+}
+
+/**
+ * Computes how many milliseconds remain until the next scheduled result reveal,
+ * IST noon cutoff (12:00:00 PM IST), or IST midnight rollover (00:00:00 IST),
+ * so public caches expire at the exact millisecond a new result or state transition occurs.
  */
 export function computeSmartCacheTtlMs(
   rows: Array<Record<string, any>>,
@@ -127,12 +138,13 @@ export function computeSmartCacheTtlMs(
   now: Date = new Date()
 ): number {
   const nowMs = now.getTime()
-  // Time until next IST midnight rollover (00:00:00 IST)
   const istNowMs = nowMs + IST_OFFSET_MS
   const msIntoISTDay = ((istNowMs % 86_400_000) + 86_400_000) % 86_400_000
   const msUntilMidnight = 86_400_000 - msIntoISTDay
+  const msUntilNextBoundary =
+    msIntoISTDay < IST_NOON_MS ? IST_NOON_MS - msIntoISTDay : msUntilMidnight
 
-  let minDelay = Math.min(defaultTtlMs, Math.max(250, msUntilMidnight))
+  let minDelay = Math.min(defaultTtlMs, Math.max(250, msUntilNextBoundary))
 
   for (const r of rows) {
     if (r?.status !== 'published' || !r?.publish_at) continue

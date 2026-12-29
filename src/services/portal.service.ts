@@ -3,6 +3,7 @@ import {
   computeSmartCacheTtlMs,
   formatTime12h,
   getISTDateISO,
+  isBeforeISTNoon,
   isResultPubliclyVisible,
   normalizeTwoDigitNumber,
 } from '../utils/ist'
@@ -22,12 +23,18 @@ export function enrichGamesWithDailyResults(
     resultMap.set(`${r.game_id}:${r.result_date}`, r)
   }
 
+  const holdYesterdayInHero = isBeforeISTNoon(now)
+
   return gamesDocs.map((raw) => {
     const g = serializeGame(raw)
     const yRow = resultMap.get(`${g.id}:${yesterdayIST}`)
     const tRow = resultMap.get(`${g.id}:${todayIST}`)
     const yVisible = isResultPubliclyVisible(yRow, now)
     const tVisible = isResultPubliclyVisible(tRow, now)
+    const yesterdayResult = yVisible ? normalizeTwoDigitNumber(yRow?.result_number) : null
+    const todayResult = tVisible ? normalizeTwoDigitNumber(tRow?.result_number) : null
+    const heroIsHoldover = !todayResult && holdYesterdayInHero && Boolean(yesterdayResult)
+    const heroResult = todayResult ?? (heroIsHoldover ? yesterdayResult : null)
 
     return {
       id: g.id,
@@ -40,8 +47,10 @@ export function enrichGamesWithDailyResults(
       show_in_banner: g.show_in_banner,
       table_section: g.table_section,
       display_order: g.display_order,
-      yesterday_result: yVisible ? normalizeTwoDigitNumber(yRow?.result_number) : null,
-      today_result: tVisible ? normalizeTwoDigitNumber(tRow?.result_number) : null,
+      yesterday_result: yesterdayResult,
+      today_result: todayResult,
+      hero_result: heroResult,
+      hero_is_holdover: heroIsHoldover,
       is_waiting: !tVisible,
     }
   })
